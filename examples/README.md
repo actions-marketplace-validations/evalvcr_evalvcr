@@ -143,3 +143,15 @@ graph run ID and shows how strict replay catches a changed question.
 [Replay a library lookup](claude-agent-sdk-stdio/README.md) to check a tool
 name, its arguments and the returned shelf. The second test records a call
 to a local Claude Agent SDK tool over stdio and checks for argument drift.
+
+## 14. Vercel AI SDK tool calls
+
+[`examples/vercel-ai-sdk-vcr`](vercel-ai-sdk-vcr/README.md) records a two-turn
+Vercel AI SDK `doGenerate` tool-call loop through `wrapAISDKModel`, executes
+the local invoice lookup between turns, and replays strictly offline with zero
+API keys or network calls:
+
+```bash
+pnpm build
+node packages/core/dist/cli.js run examples/vercel-ai-sdk-vcr --mode strict --cassette-dir examples/vercel-ai-sdk-vcr/cassettes --no-persist
+```

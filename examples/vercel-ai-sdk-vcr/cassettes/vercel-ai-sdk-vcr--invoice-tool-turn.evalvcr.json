@@ -1,0 +1,186 @@
+{
+  "schemaVersion": "evalvcr.cassette.v1",
+  "id": "00d44363-018e-45d4-95c7-259934aad74d",
+  "name": "vercel-ai-sdk-vcr--invoice-tool-turn",
+  "createdAt": "2026-12-17T18:42:37.528Z",
+  "updatedAt": "2026-12-17T18:42:37.528Z",
+  "runtime": {
+    "language": "typescript",
+    "sdkVersion": "0.5.0",
+    "nodeVersion": "v24.22.0"
+  },
+  "scrubbing": {
+    "enabled": true,
+    "redactedCount": 0,
+    "rulesApplied": []
+  },
+  "interactions": [
+    {
+      "seq": 0,
+      "kind": "llm.chat",
+      "provider": "vercel-ai",
+      "fingerprint": "e059d99f1a8305d67e86e69d8e79ce36f625ac2ec5f33b29cddcd76530a1f7ff",
+      "timestamp": "2026-12-17T18:42:37.527Z",
+      "durationMs": 0.15,
+      "request": {
+        "method": "doGenerate",
+        "target": "ai-sdk://vercel-ai/gpt-4o-mini",
+        "body": {
+          "messages": [
+            {
+              "role": "user",
+              "content": "What is the status of invoice INV-204?"
+            }
+          ],
+          "tools": [
+            {
+              "type": "function",
+              "name": "lookup_invoice",
+              "description": "Look up invoice amount and payment status by ID",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "invoiceId": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "invoiceId"
+                ]
+              }
+            }
+          ]
+        },
+        "sdk": {
+          "adapter": "vercel-ai",
+          "model": "gpt-4o-mini",
+          "operation": "doGenerate"
+        }
+      },
+      "response": {
+        "body": {
+          "text": "",
+          "finishReason": "tool-calls",
+          "toolCalls": [
+            {
+              "toolCallId": "tc-inv-1",
+              "toolName": "lookup_invoice",
+              "args": {
+                "invoiceId": "INV-204"
+              }
+            }
+          ],
+          "usage": {
+            "inputTokens": 18,
+            "outputTokens": 14,
+            "totalTokens": 32
+          }
+        },
+        "sdk": {
+          "text": "",
+          "toolCalls": [
+            {
+              "id": "tc-inv-1",
+              "name": "lookup_invoice",
+              "args": {
+                "invoiceId": "INV-204"
+              }
+            }
+          ],
+          "finishReason": "tool-calls"
+        }
+      },
+      "usage": {
+        "inputTokens": 18,
+        "outputTokens": 14,
+        "totalTokens": 32
+      }
+    },
+    {
+      "seq": 1,
+      "kind": "llm.chat",
+      "provider": "vercel-ai",
+      "fingerprint": "10155f928d75ff8c321d645612ecb1164afb9b185d4ba4791297791b8183a44d",
+      "timestamp": "2026-12-17T18:42:37.528Z",
+      "durationMs": 0.01,
+      "request": {
+        "method": "doGenerate",
+        "target": "ai-sdk://vercel-ai/gpt-4o-mini",
+        "body": {
+          "messages": [
+            {
+              "role": "user",
+              "content": "What is the status of invoice INV-204?"
+            },
+            {
+              "role": "assistant",
+              "content": "",
+              "toolCalls": [
+                {
+                  "toolCallId": "tc-inv-1",
+                  "toolName": "lookup_invoice",
+                  "args": {
+                    "invoiceId": "INV-204"
+                  }
+                }
+              ]
+            },
+            {
+              "role": "tool",
+              "toolCallId": "tc-inv-1",
+              "toolName": "lookup_invoice",
+              "result": {
+                "invoiceId": "INV-204",
+                "amountUsd": 120,
+                "status": "paid"
+              }
+            }
+          ],
+          "tools": [
+            {
+              "type": "function",
+              "name": "lookup_invoice",
+              "description": "Look up invoice amount and payment status by ID",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "invoiceId": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "invoiceId"
+                ]
+              }
+            }
+          ]
+        },
+        "sdk": {
+          "adapter": "vercel-ai",
+          "model": "gpt-4o-mini",
+          "operation": "doGenerate"
+        }
+      },
+      "response": {
+        "body": {
+          "text": "Invoice INV-204 ($120) is paid.",
+          "finishReason": "stop",
+          "usage": {
+            "inputTokens": 34,
+            "outputTokens": 9,
+            "totalTokens": 43
+          }
+        },
+        "sdk": {
+          "text": "Invoice INV-204 ($120) is paid.",
+          "finishReason": "stop"
+        }
+      },
+      "usage": {
+        "inputTokens": 34,
+        "outputTokens": 9,
+        "totalTokens": 43
+      }
+    }
+  ]
+}

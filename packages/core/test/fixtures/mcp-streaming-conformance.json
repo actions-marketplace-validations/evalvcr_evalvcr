@@ -1,0 +1,241 @@
+{
+  "schemaVersion": "evalvcr.conformance.v1",
+  "vectors": [
+    {
+      "id": "mcp-tools-list-empty",
+      "kind": "mcp.stdio",
+      "provider": "fs-mcp",
+      "requestA": {
+        "method": "POST",
+        "target": "stdio://fs-mcp",
+        "mcp": {
+          "jsonrpc": "2.0",
+          "id": 1,
+          "method": "tools/list",
+          "params": {},
+          "transport": "stdio"
+        }
+      },
+      "requestB": {
+        "target": "stdio://fs-mcp",
+        "method": "POST",
+        "mcp": {
+          "transport": "stdio",
+          "params": {},
+          "method": "tools/list",
+          "id": 99,
+          "jsonrpc": "2.0"
+        }
+      },
+      "response": {
+        "mcp": {
+          "jsonrpc": "2.0",
+          "id": 1,
+          "result": {
+            "tools": [
+              { "name": "search", "inputSchema": { "type": "object", "properties": {} } }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "mcp-tools-call-unicode-nested-and-empty-args",
+      "kind": "mcp.http",
+      "provider": "search-mcp",
+      "requestA": {
+        "method": "POST",
+        "target": "https://mcp.example.test/rpc",
+        "mcp": {
+          "jsonrpc": "2.0",
+          "id": "req-a",
+          "method": "tools/call",
+          "params": {
+            "name": "query_items",
+            "arguments": {},
+            "meta": {
+              "tags": ["alpha", ["nested", 0, false, ""]],
+              "clé": "français",
+              "日本語": "テスト"
+            }
+          },
+          "transport": "http"
+        }
+      },
+      "requestB": {
+        "method": "POST",
+        "target": "https://mcp.example.test/rpc",
+        "mcp": {
+          "transport": "http",
+          "method": "tools/call",
+          "id": "req-b",
+          "jsonrpc": "2.0",
+          "params": {
+            "meta": {
+              "日本語": "テスト",
+              "clé": "français",
+              "tags": ["alpha", ["nested", 0, false, ""]]
+            },
+            "arguments": {},
+            "name": "query_items"
+          }
+        }
+      },
+      "response": {
+        "mcp": {
+          "jsonrpc": "2.0",
+          "id": "req-a",
+          "result": {
+            "content": [{ "type": "text", "text": "ok" }]
+          }
+        }
+      }
+    },
+    {
+      "id": "mcp-tools-call-jsonrpc-error",
+      "kind": "mcp.stdio",
+      "provider": "db-mcp",
+      "requestA": {
+        "method": "POST",
+        "target": "stdio://db-mcp",
+        "mcp": {
+          "jsonrpc": "2.0",
+          "id": 7,
+          "method": "tools/call",
+          "params": {
+            "name": "run_query",
+            "arguments": {
+              "filters": [{ "field": "status", "values": ["open", "pending"] }],
+              "emptyObj": {}
+            }
+          },
+          "transport": "stdio"
+        }
+      },
+      "requestB": {
+        "method": "POST",
+        "target": "stdio://db-mcp",
+        "mcp": {
+          "jsonrpc": "2.0",
+          "id": 808,
+          "method": "tools/call",
+          "params": {
+            "arguments": {
+              "emptyObj": {},
+              "filters": [{ "values": ["open", "pending"], "field": "status" }]
+            },
+            "name": "run_query"
+          },
+          "transport": "stdio"
+        }
+      },
+      "response": {
+        "mcp": {
+          "jsonrpc": "2.0",
+          "id": 7,
+          "error": {
+            "code": -32602,
+            "message": "Invalid params: missing limit"
+          }
+        }
+      }
+    },
+    {
+      "id": "streaming-sse-chunked-tool-calls-normalized",
+      "kind": "llm.chat",
+      "provider": "openai",
+      "normalizers": {
+        "uuidPaths": [
+          "body.request_id",
+          "body.chunks[*].chunk_id",
+          "body.chunks[*].tool_calls[*].call_nonce"
+        ],
+        "iso8601Paths": ["body.timestamp", "body.chunks[*].emitted_at"],
+        "unixMsPaths": ["body.chunks[*].created_ms"]
+      },
+      "requestA": {
+        "method": "POST",
+        "target": "https://api.openai.com/v1/chat/completions",
+        "body": {
+          "model": "gpt-4o-mini",
+          "stream": true,
+          "request_id": "11111111-2222-4333-8444-555555555555",
+          "timestamp": "2026-12-17T10:00:00.000Z",
+          "chunks": [
+            {
+              "chunk_id": "aaaaaaaa-1111-4222-8333-444444444444",
+              "emitted_at": "2026-12-17T10:00:00.050Z",
+              "created_ms": 1797501600050,
+              "tool_calls": [
+                {
+                  "index": 0,
+                  "name": "lookup_order",
+                  "call_nonce": "bbbbbbbb-1111-4222-8333-444444444444",
+                  "arguments_chunk": "{\"orderId\":"
+                }
+              ]
+            },
+            {
+              "chunk_id": "cccccccc-1111-4222-8333-444444444444",
+              "emitted_at": "2026-12-17T10:00:00.090Z",
+              "created_ms": 1797501600090,
+              "tool_calls": [
+                {
+                  "index": 0,
+                  "name": "lookup_order",
+                  "call_nonce": "dddddddd-1111-4222-8333-444444444444",
+                  "arguments_chunk": "\"ORD-42\"}"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "requestB": {
+        "target": "https://api.openai.com/v1/chat/completions",
+        "method": "POST",
+        "body": {
+          "timestamp": "2026-12-17T12:30:45.999Z",
+          "request_id": "99999999-8888-4777-8666-555555555555",
+          "stream": true,
+          "model": "gpt-4o-mini",
+          "chunks": [
+            {
+              "created_ms": 1797510645100,
+              "emitted_at": "2026-12-17T12:30:45.100Z",
+              "chunk_id": "12345678-1111-4222-8333-444444444444",
+              "tool_calls": [
+                {
+                  "arguments_chunk": "{\"orderId\":",
+                  "call_nonce": "23456789-1111-4222-8333-444444444444",
+                  "name": "lookup_order",
+                  "index": 0
+                }
+              ]
+            },
+            {
+              "created_ms": 1797510645200,
+              "emitted_at": "2026-12-17T12:30:45.200Z",
+              "chunk_id": "34567890-1111-4222-8333-444444444444",
+              "tool_calls": [
+                {
+                  "arguments_chunk": "\"ORD-42\"}",
+                  "call_nonce": "45678901-1111-4222-8333-444444444444",
+                  "name": "lookup_order",
+                  "index": 0
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "stream": true,
+        "chunks": [
+          "data: {\"id\":\"chatcmpl-live-1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"lookup_order\",\"arguments\":\"{\\\"orderId\\\":\\\"ORD-42\\\"}\"}}]}}]}\n\n",
+          "data: [DONE]\n\n"
+        ]
+      }
+    }
+  ]
+}

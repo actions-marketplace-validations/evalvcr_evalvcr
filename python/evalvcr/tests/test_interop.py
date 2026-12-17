@@ -22,6 +22,12 @@ from evalvcr.cassette import (  # noqa: E402
     validate_cassette_v1,
     validate_report_v1,
 )
+from evalvcr.normalizers import (  # noqa: E402
+    apply_request_normalizers,
+    iso8601_normalizer,
+    unix_timestamp_normalizer,
+    uuid_normalizer,
+)
 from evalvcr.interceptors import wrap_mcp_stdio  # noqa: E402
 from evalvcr.runner import clear_registered_suites, define_eval, run_evals  # noqa: E402
 from evalvcr.scorers import exact_match  # noqa: E402
@@ -187,6 +193,117 @@ class TestInterop(unittest.TestCase):
                 self.assertTrue(ts_res["vcValid"])
                 self.assertTrue(ts_res["vrValid"])
                 self.assertEqual(ts_res["replayedText"], "pong")
+
+    def test_mcp_edge_case_and_streaming_conformance_vectors(self) -> None:
+        fixture_path = (
+            REPO_ROOT
+            / "packages"
+            / "core"
+            / "test"
+            / "fixtures"
+            / "mcp-streaming-conformance.json"
+        )
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        self.assertEqual(fixture["schemaVersion"], "evalvcr.conformance.v1")
+
+        py_vectors: list[dict[str, str]] = []
+        for vec in fixture["vectors"]:
+            norms = []
+            ncfg = vec.get("normalizers") or {}
+            if ncfg.get("uuidPaths"):
+                norms.append(uuid_normalizer(paths=ncfg["uuidPaths"]))
+            if ncfg.get("iso8601Paths"):
+                norms.append(iso8601_normalizer(paths=ncfg["iso8601Paths"]))
+            if ncfg.get("unixMsPaths"):
+                norms.append(
+                    unix_timestamp_normalizer(paths=ncfg["unixMsPaths"], unit="milliseconds")
+                )
+            ctx = {"kind": vec["kind"], "provider": vec["provider"]}
+            norm_a = (
+                apply_request_normalizers(vec["requestA"], norms, ctx)
+                if norms
+                else vec["requestA"]
+            )
+            norm_b = (
+                apply_request_normalizers(vec["requestB"], norms, ctx)
+                if norms
+                else vec["requestB"]
+            )
+            fp_a = compute_fingerprint(vec["kind"], vec["provider"], norm_a)
+            fp_b = compute_fingerprint(vec["kind"], vec["provider"], norm_b)
+            self.assertEqual(fp_a, fp_b, vec["id"])
+            py_vectors.append(
+                {
+                    "id": vec["id"],
+                    "canonA": canonical_json(norm_a),
+                    "canonB": canonical_json(norm_b),
+                    "canonResponse": canonical_json(vec["response"]),
+                    "fp": fp_a,
+                }
+            )
+
+            # Verify record A -> strict replay B succeeds, preserving JSON-RPC error or SSE chunks.
+            with tempfile.TemporaryDirectory() as tmp:
+                with CassetteVCR(
+                    vec["id"],
+                    cassette_dir=tmp,
+                    mode="record",
+                    request_normalizers=norms or None,
+                ) as rec:
+                    rec.interact(
+                        vec["kind"],
+                        vec["provider"],
+                        vec["requestA"],
+                        lambda r=vec["response"]: {"response": r},
+                    )
+                with CassetteVCR(
+                    vec["id"],
+                    cassette_dir=tmp,
+                    mode="strict",
+                    request_normalizers=norms or None,
+                ) as rep:
+                    hit = rep.interact(
+                        vec["kind"],
+                        vec["provider"],
+                        vec["requestB"],
+                        lambda: self.fail("unexpected live fallback on conformance vector"),
+                    )
+                    rep.verify_complete()
+                    if "error" in (vec["response"].get("mcp") or {}):
+                        self.assertEqual(
+                            hit["response"]["mcp"]["error"]["code"],
+                            vec["response"]["mcp"]["error"]["code"],
+                        )
+
+        node_bin = shutil.which("node")
+        ts_norm_js = REPO_ROOT / "packages" / "core" / "dist" / "normalizers.js"
+        if node_bin and TS_SCHEMAS_JS.exists() and ts_norm_js.exists():
+            node_script = (
+                "import fs from 'node:fs';"
+                f"import {{ canonicalJson, computeFingerprint }} from {json.dumps(TS_SCHEMAS_JS.as_uri())};"
+                f"import {{ applyRequestNormalizers, iso8601Normalizer, unixTimestampNormalizer, uuidNormalizer }} from {json.dumps(ts_norm_js.as_uri())};"
+                f"const fixture = JSON.parse(fs.readFileSync({json.dumps(str(fixture_path))}, 'utf8'));"
+                "const out = fixture.vectors.map((vec) => {"
+                "  const norms = [];"
+                "  if (vec.normalizers?.uuidPaths?.length) norms.push(uuidNormalizer({ paths: vec.normalizers.uuidPaths }));"
+                "  if (vec.normalizers?.iso8601Paths?.length) norms.push(iso8601Normalizer({ paths: vec.normalizers.iso8601Paths }));"
+                "  if (vec.normalizers?.unixMsPaths?.length) norms.push(unixTimestampNormalizer({ paths: vec.normalizers.unixMsPaths, unit: 'milliseconds' }));"
+                "  const ctx = { kind: vec.kind, provider: vec.provider };"
+                "  const na = norms.length ? applyRequestNormalizers(vec.requestA, norms, ctx) : vec.requestA;"
+                "  const nb = norms.length ? applyRequestNormalizers(vec.requestB, norms, ctx) : vec.requestB;"
+                "  return { id: vec.id, canonA: canonicalJson(na), canonB: canonicalJson(nb), canonResponse: canonicalJson(vec.response), fp: computeFingerprint(vec.kind, vec.provider, na) };"
+                "});"
+                "console.log(JSON.stringify(out));"
+            )
+            proc = subprocess.run(
+                [node_bin, "--input-type=module", "-e", node_script],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
+            ts_vectors = json.loads(proc.stdout.strip())
+            self.assertEqual(py_vectors, ts_vectors)
 
 
 if __name__ == "__main__":
