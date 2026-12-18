@@ -15,7 +15,7 @@ import {
   validateCassetteV1,
 } from "./schemas.js";
 import { applyRequestNormalizers } from "./normalizers.js";
-import { scrubValue, scrubValueDetailed } from "./scrub.js";
+import { scrubText, scrubValue, scrubValueDetailed } from "./scrub.js";
 import type {
   CassetteInteractionRequestV1,
   CassetteInteractionV1,
@@ -42,12 +42,90 @@ export interface VCREngineOptions {
   metadata?: Record<string, unknown>;
 }
 
+function diagnosticString(value: unknown, canonical = false): string {
+  try {
+    if (canonical) return canonicalJson(value);
+    return JSON.stringify(value, (_, v) => typeof v === "bigint" ? String(v) : v) ?? "undefined";
+  } catch {
+    return "[unserializable]";
+  }
+}
+
+function formatMissDiffValue(value: unknown, maxLen = 80): string {
+  const raw = scrubText(diagnosticString(scrubValue(value)));
+  if (raw.length <= maxLen) return raw;
+  return `${raw.slice(0, maxLen - 3)}...`;
+}
+
+function collectLeafFields(
+  value: unknown,
+  prefix: string,
+  out: Map<string, string>,
+  ancestors = new WeakSet<object>(),
+  depth = 0
+): void {
+  if (depth > 32) {
+    if (prefix) out.set(prefix, '"[MAX_DEPTH]"');
+    return;
+  }
+  if (typeof value !== "object" || value === null) {
+    if (prefix) out.set(prefix, diagnosticString(value, true));
+    return;
+  }
+  if (ancestors.has(value)) {
+    if (prefix) out.set(prefix, '"[CIRCULAR]"');
+    return;
+  }
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) {
+        collectLeafFields(value[i], `${prefix}[${i}]`, out, ancestors, depth + 1);
+      }
+      return;
+    }
+    if (isPlainObject(value)) {
+      for (const key of Object.keys(value)) {
+        const nextPath = prefix ? `${prefix}.${key}` : key;
+        collectLeafFields(value[key], nextPath, out, ancestors, depth + 1);
+      }
+      return;
+    }
+    if (prefix) out.set(prefix, diagnosticString(value, true));
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+function fieldOverlapScore(
+  expectedEnv: unknown,
+  actualEnv: unknown
+): { exactMatches: number; keyMatches: number } {
+  const expLeaves = new Map<string, string>();
+  const actLeaves = new Map<string, string>();
+  collectLeafFields(expectedEnv, "", expLeaves);
+  collectLeafFields(actualEnv, "", actLeaves);
+  let exactMatches = 0;
+  let keyMatches = 0;
+  for (const [path, actVal] of actLeaves) {
+    const expVal = expLeaves.get(path);
+    if (expVal !== undefined) {
+      keyMatches += 1;
+      if (expVal === actVal) {
+        exactMatches += 1;
+      }
+    }
+  }
+  return { exactMatches, keyMatches };
+}
+
 export class CassetteMissError extends Error {
   readonly cassetteName: string;
   readonly kind: InteractionKind;
   readonly provider: string;
   readonly target: string;
   readonly fingerprint: string;
+  readonly candidateIndex?: number;
   readonly diffs?: DriftDiffItem[];
 
   constructor(params: {
@@ -56,6 +134,7 @@ export class CassetteMissError extends Error {
     provider: string;
     target: string;
     fingerprint: string;
+    candidateIndex?: number;
     diffs?: DriftDiffItem[];
     message?: string;
   }) {
@@ -63,21 +142,32 @@ export class CassetteMissError extends Error {
       .slice(0, 3)
       .map(
         (d) =>
-          `${d.path}: expected=${JSON.stringify(d.expected)} actual=${JSON.stringify(d.actual)}`
+          `${scrubText(d.path || "<root>")}: expected=${formatMissDiffValue(d.expected)} actual=${formatMissDiffValue(d.actual)}`
       )
       .join("; ");
+    const candidateTag =
+      params.candidateIndex !== undefined
+        ? ` [closest candidate index=${params.candidateIndex}]`
+        : "";
     super(
       params.message ??
-        `Cassette miss in "${params.cassetteName}" for ${params.kind} (${params.provider}) target "${params.target}" [fingerprint=${params.fingerprint}]${diffSummary ? `: ${diffSummary}` : ""}`
+        `Cassette miss in "${params.cassetteName}" for ${params.kind} (${params.provider}) target "${scrubText(params.target)}" [fingerprint=${params.fingerprint}]${candidateTag}${diffSummary ? `: ${diffSummary}` : ""}`
     );
     this.name = "CassetteMissError";
     this.cassetteName = params.cassetteName;
     this.kind = params.kind;
     this.provider = params.provider;
-    this.target = params.target;
+    this.target = scrubText(params.target);
     this.fingerprint = params.fingerprint;
+    if (params.candidateIndex !== undefined) {
+      this.candidateIndex = params.candidateIndex;
+    }
     if (params.diffs !== undefined) {
-      this.diffs = params.diffs;
+      this.diffs = params.diffs.map((d) => ({
+        path: scrubText(d.path || "<root>"),
+        expected: scrubValue(d.expected),
+        actual: scrubValue(d.actual),
+      }));
     }
   }
 }
@@ -256,8 +346,10 @@ function compareDiffValues(
     }
   }
 
-  if (canonicalJson(expected) === canonicalJson(actual)) {
-    return [];
+  try {
+    if (canonicalJson(expected) === canonicalJson(actual)) return [];
+  } catch {
+    // Non-JSON values still deserve a diff when equality cannot be established.
   }
 
   return [{
@@ -602,66 +694,93 @@ export class VCREngine implements VCRController {
     }
 
     if (matchedIndex === -1) {
-      const actualEnv =
+      const actualEnv = scrubValue(
         this.scrubEnabled || this.requestNormalizers.length > 0
           ? buildFingerprintEnvelopeFromScrubbed(
               input.kind,
               input.provider,
               effectiveReq
             )
-          : buildFingerprintEnvelope(input.kind, input.provider, input.request);
-      let bestIndex = -1;
-      let bestRank = 0;
+          : buildFingerprintEnvelope(input.kind, input.provider, input.request)
+      );
+      const unconsumedIndices: number[] = [];
+      let hasSameKind = false;
       for (let i = 0; i < this.recorded.length; i += 1) {
-        if (this.consumedIndices.has(i)) {
-          continue;
-        }
-        const item = this.recorded[i];
-        const itemTarget = this.recordedComparison(item).request.target;
-        let rank = 0;
-        if (item.kind === input.kind) {
-          rank = 1;
-          if (item.provider === input.provider) {
-            rank = itemTarget === effectiveReq.target ? 3 : 2;
-          }
-        }
-        if (rank > bestRank) {
-          bestRank = rank;
-          bestIndex = i;
+        if (this.consumedIndices.has(i)) continue;
+        unconsumedIndices.push(i);
+        if (this.recorded[i].kind === input.kind) {
+          hasSameKind = true;
         }
       }
-      const diffs =
-        bestIndex >= 0
-          ? diffValues(
-              this.requestNormalizers.length > 0
-                ? buildFingerprintEnvelopeFromScrubbed(
-                    this.recorded[bestIndex].kind,
-                    this.recorded[bestIndex].provider,
-                    this.recordedComparison(this.recorded[bestIndex]).request
-                  )
-                : buildFingerprintEnvelope(
-                    this.recorded[bestIndex].kind,
-                    this.recorded[bestIndex].provider,
-                    this.recordedComparison(this.recorded[bestIndex]).request
-                  ),
-              actualEnv
-            )
+      const candidatePool = hasSameKind
+        ? unconsumedIndices.filter((i) => this.recorded[i].kind === input.kind)
+        : unconsumedIndices;
+
+      let bestIndex = -1;
+      let bestExpectedEnv: Record<string, unknown> | undefined;
+      let bestExact = -1;
+      let bestKey = -1;
+      let bestProv = -1;
+      let bestTarget = -1;
+      for (const i of candidatePool) {
+        const item = this.recorded[i];
+        const comp = this.recordedComparison(item);
+        const itemEnv = scrubValue(
+          this.requestNormalizers.length > 0
+            ? buildFingerprintEnvelopeFromScrubbed(
+                item.kind,
+                item.provider,
+                comp.request
+              )
+            : buildFingerprintEnvelope(item.kind, item.provider, comp.request)
+        );
+        const { exactMatches, keyMatches } = fieldOverlapScore(
+          itemEnv,
+          actualEnv
+        );
+        const provScore = item.provider === input.provider ? 1 : 0;
+        const targetScore = comp.request.target === effectiveReq.target ? 1 : 0;
+        const isBetter =
+          bestIndex === -1 ||
+          provScore > bestProv ||
+          (provScore === bestProv &&
+            (targetScore > bestTarget ||
+              (targetScore === bestTarget &&
+                (exactMatches > bestExact ||
+                  (exactMatches === bestExact && keyMatches > bestKey)))));
+        if (isBetter) {
+          bestIndex = i;
+          bestExpectedEnv = itemEnv;
+          bestExact = exactMatches;
+          bestKey = keyMatches;
+          bestProv = provScore;
+          bestTarget = targetScore;
+        }
+      }
+      const rawDiffs =
+        bestIndex >= 0 && bestExpectedEnv !== undefined
+          ? diffValues(bestExpectedEnv, actualEnv)
           : [];
-      const diffSummary = diffs
-        .slice(0, 3)
-        .map(
-          (d) =>
-            `${d.path}: expected=${JSON.stringify(d.expected)} actual=${JSON.stringify(d.actual)}`
-        )
-        .join("; ");
+      if (bestIndex >= 0 && rawDiffs.length === 0) {
+        rawDiffs.push({
+          path: "fingerprint",
+          expected: this.recordedComparison(this.recorded[bestIndex]).fingerprint,
+          actual: fingerprint,
+        });
+      }
+      const diffs: DriftDiffItem[] = rawDiffs.map((d) => ({
+        path: d.path,
+        expected: scrubValue(d.expected),
+        actual: scrubValue(d.actual),
+      }));
       throw new CassetteMissError({
         cassetteName: this.name,
         kind: input.kind,
         provider: input.provider,
-        target: effectiveReq.target,
+        target: scrubText(String(scrubValue(effectiveReq.target))),
         fingerprint,
+        ...(bestIndex >= 0 ? { candidateIndex: bestIndex } : {}),
         diffs,
-        message: `Cassette miss in "${this.name}" for ${input.kind} (${input.provider}) target "${effectiveReq.target}" [fingerprint=${fingerprint}]${diffSummary ? `: ${diffSummary}` : ""}`,
       });
     }
 

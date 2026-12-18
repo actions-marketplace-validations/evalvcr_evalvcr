@@ -1,9 +1,13 @@
 // packages/core/test/normalizers.test.ts
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { findPython } from "./python-bin.js";
 import {
+  canonicalJson,
   CassetteDriftError,
   clearRegisteredSuites,
   computeFingerprint,
@@ -16,6 +20,7 @@ import {
   scrubCassette,
   unixTimestampNormalizer,
   uuidNormalizer,
+  volatileFieldsPreset,
   withVCR,
 } from "../src/index.js";
 
@@ -341,4 +346,89 @@ describe("shape-preserving request normalizers", () => {
     );
     expect((out.body as { token: string }).token).toBe("<tok>");
   });
+
+  it("volatileFieldsPreset normalizes volatile keys by shape, honors overrides, and matches Python hashes byte-for-byte", () => {
+    const req = {
+      method: "POST",
+      target: "https://api.example.test/v1/chat",
+      body: {
+        id: "chatcmpl-999",
+        created: 1735689600,
+        request_id: "11111111-2222-4333-8444-555555555555",
+        timestamp: "2026-12-17T10:15:30Z",
+        meta: {
+          id: 42,
+          timestamp: 1735689600123,
+          trace_id: "trace-abc",
+        },
+        prompt: "keep intact",
+      },
+    };
+    const preset = volatileFieldsPreset({ extraKeys: ["trace_id"] });
+    const ctx = { kind: "http.fetch" as const, provider: "example.test" };
+    const normalized = preset(req, ctx);
+
+    expect(normalized.body).toEqual({
+      id: "<string>",
+      created: "<unix-s>",
+      request_id: "<uuid>",
+      timestamp: "<iso8601>",
+      meta: {
+        id: "<int>",
+        timestamp: "<unix-ms>",
+        trace_id: "<string>",
+      },
+      prompt: "keep intact",
+    });
+
+    // Opt-in only: default computeFingerprint on raw request stays distinct from modified volatile values.
+    const rawOther = {
+      ...req,
+      body: { ...req.body, id: "chatcmpl-other" },
+    };
+    expect(computeFingerprint("http.fetch", "example.test", req)).not.toBe(
+      computeFingerprint("http.fetch", "example.test", rawOther)
+    );
+    expect(computeFingerprint("http.fetch", "example.test", normalized)).toBe(
+      computeFingerprint("http.fetch", "example.test", preset(rawOther, ctx))
+    );
+
+    const pythonBin = findPython();
+    if (pythonBin) {
+      const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+      const pyScript = [
+        "import json, sys",
+        "from evalvcr import canonical_json, compute_fingerprint, volatile_fields_preset",
+        "req = json.loads(sys.argv[1])",
+        "norm = volatile_fields_preset(extra_keys=['trace_id'])(req, {'kind': 'http.fetch', 'provider': 'example.test'})",
+        "print(json.dumps({'canon': canonical_json(norm), 'fp': compute_fingerprint('http.fetch', 'example.test', norm)}))",
+      ].join("\n");
+      const pyOut = spawnSync(pythonBin, ["-c", pyScript, JSON.stringify(req)], {
+        cwd: repoRoot,
+        env: { ...process.env, PYTHONPATH: resolve(repoRoot, "python/evalvcr/src") },
+        encoding: "utf8",
+      });
+      expect(pyOut.status).toBe(0);
+      const parsed = JSON.parse(pyOut.stdout.trim()) as { canon: string; fp: string };
+      expect(parsed.canon).toBe(canonicalJson(normalized));
+      expect(parsed.fp).toBe(computeFingerprint("http.fetch", "example.test", normalized));
+    }
+  });
+});
+
+it("strictly replays typed volatile placeholders", async () => {
+  const cassettePath = join(makeTempDir(), "typed.evalvcr.json");
+  for (const mode of ["record", "strict"] as const) {
+    await withVCR({ name: "typed", cassettePath, mode, requestNormalizers: [volatileFieldsPreset({ paths: [] })] }, async (vcr) => {
+      await vcr.interact({
+        kind: "http.fetch",
+        provider: "example.test",
+        request: { target: "https://example.test", body: { id: mode === "record" ? 42 : 43, created: 1700000000 } },
+        execute: () => {
+          expect(mode).toBe("record");
+          return { response: { status: 200 } };
+        },
+      });
+    });
+  }
 });

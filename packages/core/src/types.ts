@@ -316,6 +316,7 @@ export interface RequestNormalizerContext {
 }
 
 export interface ValueNormalizerContext {
+  propertyKey?: string | undefined;
   kind: InteractionKind;
   provider: string;
   path: string;

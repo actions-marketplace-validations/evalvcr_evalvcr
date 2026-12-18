@@ -95,6 +95,7 @@ def _clone_and_walk_value(
     ancestors: set[int],
     context: dict[str, str],
     transform: ValueNormalizer,
+    property_key: str | None = None,
 ) -> Any:
     if depth >= _MAX_WALK_DEPTH:
         return node
@@ -103,6 +104,8 @@ def _clone_and_walk_value(
         "provider": context["provider"],
         "path": path,
     }
+    if property_key is not None:
+        ctx["property_key"] = property_key
     if node is None or not isinstance(node, (list, tuple, dict)):
         return transform(node, ctx)
 
@@ -130,7 +133,7 @@ def _clone_and_walk_value(
             key_str = str(key)
             next_path = f"{path}.{key_str}" if path else key_str
             out[key] = _clone_and_walk_value(
-                val, next_path, depth + 1, ancestors, context, transform
+                val, next_path, depth + 1, ancestors, context, transform, key_str
             )
         return transform(out, ctx)
     finally:
@@ -337,6 +340,54 @@ def field_normalizer(
             if not matches_normalizer_path(ctx["path"], scoped):
                 return value
             return transform(value, ctx)
+
+        return map_request_values(request, context, inner)
+
+    return normalize
+
+
+DEFAULT_VOLATILE_KEYS: tuple[str, ...] = ("id", "created", "request_id", "timestamp")
+
+
+def _normalize_volatile_scalar(value: Any) -> Any:
+    if isinstance(value, str):
+        if value in {"<uuid>", "<iso8601>", "<unix-s>", "<unix-ms>", "<int>", "<string>"}:
+            return value
+        if _UUID_EXACT_RE.fullmatch(value):
+            return "<uuid>"
+        iso_match = _ISO8601_EXACT_RE.fullmatch(value)
+        if iso_match and _is_valid_iso_parts(iso_match):
+            return "<iso8601>"
+        return "<string>"
+    if (type(value) in (int, float) and abs(value) < 2**53
+            and int(value) == value):
+        if _UNIX_SECONDS_MIN <= value <= _UNIX_SECONDS_MAX:
+            return "<unix-s>"
+        if _UNIX_MILLIS_MIN <= value <= _UNIX_MILLIS_MAX:
+            return "<unix-ms>"
+        return "<int>"
+    return value
+
+
+def volatile_fields_preset(
+    *,
+    keys: Sequence[str] | None = None,
+    extra_keys: Sequence[str] | None = None,
+    paths: Sequence[str] | None = None,
+) -> RequestNormalizer:
+    active_keys = set(DEFAULT_VOLATILE_KEYS if keys is None else keys)
+    if extra_keys:
+        active_keys.update(extra_keys)
+    scoped = tuple(paths) if paths else None
+
+    def normalize(request: dict[str, Any], context: dict[str, str]) -> dict[str, Any]:
+        def inner(value: Any, ctx: dict[str, str]) -> Any:
+            leaf = ctx.get("property_key")
+            if leaf is None or leaf not in active_keys:
+                return value
+            if not matches_normalizer_path(ctx["path"], scoped):
+                return value
+            return _normalize_volatile_scalar(value)
 
         return map_request_values(request, context, inner)
 

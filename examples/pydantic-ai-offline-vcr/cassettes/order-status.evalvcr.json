@@ -1,0 +1,109 @@
+{
+  "schemaVersion": "evalvcr.cassette.v1",
+  "id": "88768b35-0b65-4033-a5c3-4b3e0a69e84b",
+  "name": "order-status",
+  "createdAt": "2026-12-17T18:43:44.369Z",
+  "updatedAt": "2026-12-17T18:43:44.369Z",
+  "runtime": {
+    "language": "python",
+    "sdkVersion": "0.5.0",
+    "pythonVersion": "3.12.16"
+  },
+  "scrubbing": {
+    "enabled": true,
+    "redactedCount": 0,
+    "rulesApplied": []
+  },
+  "interactions": [
+    {
+      "seq": 0,
+      "kind": "llm.responses",
+      "provider": "pydantic-ai",
+      "fingerprint": "a8f3a04fce136cb3ab44d5aa671079bbcd56ed2d5f322f25f76f22801d55ea10",
+      "timestamp": "2026-12-17T18:43:44.368Z",
+      "durationMs": 0.01,
+      "request": {
+        "method": "POST",
+        "target": "pydantic-ai://offline/order-status",
+        "body": {
+          "messages": [
+            {
+              "role": "user",
+              "content": "Check the shipping status for order ORD-882."
+            }
+          ],
+          "tools": [
+            "get_order_status"
+          ],
+          "result_type": "OrderStatusResult"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "tool_calls": [
+            {
+              "id": "call_order_1",
+              "name": "get_order_status",
+              "args": {
+                "order_id": "ORD-882"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "seq": 1,
+      "kind": "llm.responses",
+      "provider": "pydantic-ai",
+      "fingerprint": "dd5e1b466486ff25a01dd94c80bff3386f51cf790e7ed8e5fce26f725d0fc1e3",
+      "timestamp": "2026-12-17T18:43:44.369Z",
+      "durationMs": 0.01,
+      "request": {
+        "method": "POST",
+        "target": "pydantic-ai://offline/order-status",
+        "body": {
+          "messages": [
+            {
+              "role": "user",
+              "content": "Check the shipping status for order ORD-882."
+            },
+            {
+              "role": "assistant",
+              "tool_calls": [
+                {
+                  "id": "call_order_1",
+                  "name": "get_order_status",
+                  "args": {
+                    "order_id": "ORD-882"
+                  }
+                }
+              ]
+            },
+            {
+              "role": "tool",
+              "tool_call_id": "call_order_1",
+              "name": "get_order_status",
+              "content": "{\"eta_days\": 2, \"order_id\": \"ORD-882\", \"status\": \"shipped\"}"
+            }
+          ],
+          "tools": [
+            "get_order_status"
+          ],
+          "result_type": "OrderStatusResult"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "structured_output": {
+            "order_id": "ORD-882",
+            "status": "shipped",
+            "summary": "Order ORD-882 has shipped (ETA: 2 days)."
+          }
+        }
+      }
+    }
+  ]
+}

@@ -39,6 +39,19 @@ export interface PatternNormalizerOptions {
   inline?: boolean;
 }
 
+export interface VolatileFieldsPresetOptions {
+  keys?: readonly string[];
+  extraKeys?: readonly string[];
+  paths?: readonly string[];
+}
+
+export const DEFAULT_VOLATILE_KEYS: readonly string[] = [
+  "id",
+  "created",
+  "request_id",
+  "timestamp",
+];
+
 const MAX_WALK_DEPTH = 64;
 
 const UUID_EXACT_RE =
@@ -133,11 +146,12 @@ function cloneAndWalkValue(
   depth: number,
   ancestors: WeakSet<object>,
   context: RequestNormalizerContext,
-  transform: ValueNormalizer
+  transform: ValueNormalizer,
+  propertyKey?: string
 ): unknown {
   if (depth >= MAX_WALK_DEPTH) return node;
   if (node === null || typeof node !== "object") {
-    return transform(node, { kind: context.kind, provider: context.provider, path });
+    return transform(node, { kind: context.kind, provider: context.provider, path, propertyKey });
   }
   if (ancestors.has(node)) return "[CIRCULAR]";
 
@@ -170,7 +184,7 @@ function cloneAndWalkValue(
         setSafeProp(
           out,
           key,
-          cloneAndWalkValue(node[key], nextPath, depth + 1, ancestors, context, transform)
+          cloneAndWalkValue(node[key], nextPath, depth + 1, ancestors, context, transform, key)
         );
       }
       return transform(out, { kind: context.kind, provider: context.provider, path });
@@ -403,6 +417,52 @@ export function fieldNormalizer(
         return value;
       }
       return transform(value, ctx);
+    });
+}
+
+function normalizeVolatileScalar(value: unknown): unknown {
+  if (typeof value === "string") {
+    if (["<uuid>", "<iso8601>", "<unix-s>", "<unix-ms>", "<int>", "<string>"].includes(value)) return value;
+    if (UUID_EXACT_RE.test(value)) {
+      return "<uuid>";
+    }
+    const isoMatch = ISO8601_EXACT_RE.exec(value);
+    if (isoMatch && isValidIsoParts(isoMatch)) {
+      return "<iso8601>";
+    }
+    return "<string>";
+  }
+  if (typeof value === "number" && Number.isSafeInteger(value)) {
+    if (value >= UNIX_SECONDS_MIN && value <= UNIX_SECONDS_MAX) {
+      return "<unix-s>";
+    }
+    if (value >= UNIX_MILLIS_MIN && value <= UNIX_MILLIS_MAX) {
+      return "<unix-ms>";
+    }
+    return "<int>";
+  }
+  return value;
+}
+
+export function volatileFieldsPreset(
+  options: VolatileFieldsPresetOptions = {}
+): RequestNormalizer {
+  const keySet = new Set<string>(options.keys ?? DEFAULT_VOLATILE_KEYS);
+  for (const extra of options.extraKeys ?? []) {
+    keySet.add(extra);
+  }
+  const paths = options.paths?.length ? [...options.paths] : undefined;
+
+  return (request, context) =>
+    mapRequestValues(request, context, (value, ctx) => {
+      const leaf = ctx.propertyKey;
+      if (leaf === undefined || !keySet.has(leaf)) {
+        return value;
+      }
+      if (!matchesNormalizerPath(ctx.path, paths)) {
+        return value;
+      }
+      return normalizeVolatileScalar(value);
     });
 }
 

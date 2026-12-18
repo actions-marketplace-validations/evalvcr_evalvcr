@@ -72,4 +72,5 @@ defineEval("multi-turn-agent", {
 ```
 
 - Valid fresh values of the expected shape replay deterministically in `--mode strict`, while malformed values (such as `"not-a-uuid"` or `"2026-02-30T00:00:00Z"`) still fail with a field-level `CassetteDriftError` (`expected="<uuid>"`).
+- For common LLM and MCP volatile metadata keys (`id`, `created`, `request_id`, `timestamp`), pass `volatileFieldsPreset({ extraKeys: [...] })` (or `volatile_fields_preset(extra_keys=[...])` in Python) to normalize string, integer, UUID, and ISO-8601 values by shape while leaving unmatched keys untouched.
 - Custom boundaries can use `patternNormalizer({ pattern, placeholder, paths, inline })` or `fieldNormalizer(paths, transform)`. Secret/PII scrubbing still runs before and after custom normalizers.

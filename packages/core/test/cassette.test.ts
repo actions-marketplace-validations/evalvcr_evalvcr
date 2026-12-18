@@ -208,4 +208,180 @@ describe("canonical and cyclic regression", () => {
     };
     expect(validateCassetteV1(cassette).valid).toBe(true);
   });
+
+  it("reports closest candidate index, field overlap ranking, and scrubbed diffs on single-turn, multi-turn, and wrong-kind misses", async () => {
+    const dir = makeTempDir();
+    const rawSecret = ["sk-", "live_", "testsecret1234567890abcdef"].join("");
+
+    // Single-turn miss + secret redaction even with scrub: false
+    await withVCR({ name: "single-miss", cassetteDir: dir, mode: "record", scrub: false }, async (vcr) => {
+      await vcr.interact({
+        kind: "llm.chat",
+        provider: "openai",
+        request: {
+          method: "POST",
+          target: "https://api.openai.com/v1/chat/completions",
+          body: { model: "gpt-4o", prompt: `hello ${rawSecret}` },
+        },
+        execute: () => ({ response: { status: 200, body: { reply: "ok" } } }),
+      });
+    });
+
+    await withVCR({ name: "single-miss", cassetteDir: dir, mode: "replay", scrub: false }, async (vcr) => {
+      let caught: unknown;
+      try {
+        await vcr.interact({
+          kind: "llm.chat",
+          provider: "openai",
+          request: {
+            method: "POST",
+            target: "https://api.openai.com/v1/chat/completions",
+            body: { model: "gpt-4o", prompt: `goodbye ${rawSecret}` },
+          },
+          execute: () => ({ response: {} }),
+        });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(CassetteMissError);
+      const miss = caught as CassetteMissError;
+      expect(miss.candidateIndex).toBe(0);
+      expect(miss.message).toContain("closest candidate index=0");
+      expect(miss.message).toContain("body.prompt");
+      expect(miss.message).not.toContain(rawSecret);
+      expect(JSON.stringify(miss.diffs)).not.toContain(rawSecret);
+    });
+
+    // Multi-turn & wrong-kind selection: index 1 matches same kind AND more fields than index 0/2
+    await withVCR({ name: "multi-miss", cassetteDir: dir, mode: "record" }, async (vcr) => {
+      await vcr.interact({
+        kind: "http.fetch",
+        provider: "api",
+        request: { method: "GET", target: "https://api.test/health", body: { check: true } },
+        execute: () => ({ response: { status: 200 } }),
+      });
+      await vcr.interact({
+        kind: "llm.chat",
+        provider: "openai",
+        request: {
+          method: "POST",
+          target: "https://api.openai.com/v1/chat/completions",
+          body: { model: "gpt-4o", temperature: 0, system: "helper", prompt: "turn one" },
+        },
+        execute: () => ({ response: { body: { text: "one" } } }),
+      });
+      await vcr.interact({
+        kind: "llm.chat",
+        provider: "openai",
+        request: {
+          method: "POST",
+          target: "https://api.openai.com/v1/chat/completions",
+          body: { model: "gpt-4o", temperature: 0, system: "helper", prompt: "turn two", extra: "yes" },
+        },
+        execute: () => ({ response: { body: { text: "two" } } }),
+      });
+    });
+
+    await withVCR({ name: "multi-miss", cassetteDir: dir, mode: "replay" }, async (vcr) => {
+      let multiCaught: unknown;
+      try {
+        await vcr.interact({
+          kind: "llm.chat",
+          provider: "openai",
+          request: {
+            method: "POST",
+            target: "https://api.openai.com/v1/chat/completions",
+            body: { model: "gpt-4o", temperature: 0, system: "helper", prompt: "turn three", extra: "yes" },
+          },
+          execute: () => ({ response: {} }),
+        });
+      } catch (err) {
+        multiCaught = err;
+      }
+      expect(multiCaught).toBeInstanceOf(CassetteMissError);
+      const multiMiss = multiCaught as CassetteMissError;
+      // Candidate 2 shares `extra: "yes"` + all other fields except prompt -> wins over 1 and kind-mismatch 0
+      expect(multiMiss.candidateIndex).toBe(2);
+      expect(multiMiss.message).toContain("closest candidate index=2");
+      expect(multiMiss.diffs?.some((d) => d.path === "body.prompt")).toBe(true);
+
+      // Wrong kind: mcp.stdio has no exact kind match -> picks an unconsumed candidate and diffs `kind`
+      let wrongKindCaught: unknown;
+      try {
+        await vcr.interact({
+          kind: "mcp.stdio",
+          provider: "unknown-mcp",
+          request: { target: "stdio://none" },
+          execute: () => ({ response: {} }),
+        });
+      } catch (err) {
+        wrongKindCaught = err;
+      }
+      expect(wrongKindCaught).toBeInstanceOf(CassetteMissError);
+      const wrongKindMiss = wrongKindCaught as CassetteMissError;
+      expect(wrongKindMiss.candidateIndex).toBeTypeOf("number");
+      expect(wrongKindMiss.diffs?.some((d) => d.path === "kind")).toBe(true);
+    });
+  });
+});
+
+it("scrubs direct miss diagnostics and tolerates bigint and missing values", () => {
+  const secret = ["sk-", "live_", "testsecret1234567890abcdef"].join("");
+  const error = new CassetteMissError({
+    cassetteName: "safe", kind: "http.fetch", provider: "example.test",
+    target: secret, fingerprint: "abc",
+    diffs: [{ path: secret, expected: undefined, actual: BigInt(2) }],
+  });
+  expect(error.message).toContain("expected=undefined");
+  expect(error.message).not.toContain(secret);
+  expect(error.target).not.toContain(secret);
+  expect(error.diffs?.[0]?.path).not.toContain(secret);
+});
+
+it("prefers same provider and target over cross-provider field overlap on miss", async () => {
+  const dir = makeTempDir();
+  await withVCR({ name: "provider-precedence", cassetteDir: dir, mode: "record" }, async (vcr) => {
+    await vcr.interact({
+      kind: "llm.chat",
+      provider: "openai",
+      request: {
+        method: "POST",
+        target: "https://api.openai.com/v1/chat/completions",
+        body: { prompt: "expected openai prompt" },
+      },
+      execute: () => ({ response: { status: 200, body: { text: "openai" } } }),
+    });
+    await vcr.interact({
+      kind: "llm.chat",
+      provider: "anthropic",
+      request: {
+        method: "POST",
+        target: "https://api.anthropic.com/v1/messages",
+        body: { a: 1, b: 2, c: 3, d: 4, secret_context: "other-provider-private" },
+      },
+      execute: () => ({ response: { status: 200, body: { text: "anthropic" } } }),
+    });
+  });
+
+  await withVCR({ name: "provider-precedence", cassetteDir: dir, mode: "replay" }, async (vcr) => {
+    let caught: unknown;
+    try {
+      await vcr.interact({
+        kind: "llm.chat",
+        provider: "openai",
+        request: {
+          method: "POST",
+          target: "https://api.openai.com/v1/chat/completions",
+          body: { a: 1, b: 2, c: 3, d: 4, prompt: "actual openai prompt" },
+        },
+        execute: () => ({ response: {} }),
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(CassetteMissError);
+    const miss = caught as CassetteMissError;
+    expect(miss.candidateIndex).toBe(0);
+    expect(JSON.stringify(miss.diffs)).not.toContain("other-provider-private");
+  });
 });

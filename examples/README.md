@@ -155,3 +155,13 @@ API keys or network calls:
 pnpm build
 node packages/core/dist/cli.js run examples/vercel-ai-sdk-vcr --mode strict --cassette-dir examples/vercel-ai-sdk-vcr/cassettes --no-persist
 ```
+
+## 15. PydanticAI-style example with pytest
+
+[Replay the structured order-status flow](pydantic-ai-offline-vcr/README.md) to
+run a local tool call between two synthetic model turns and assert the structured
+`OrderStatusResult` with zero external dependencies or API keys:
+
+```bash
+PYTHONPATH=python/evalvcr/src pytest -p evalvcr.pytest_plugin examples/pydantic-ai-offline-vcr/ -v
+```

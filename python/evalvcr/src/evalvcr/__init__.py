@@ -99,6 +99,7 @@ from evalvcr.normalizers import (
     pattern_normalizer,
     unix_timestamp_normalizer,
     uuid_normalizer,
+    volatile_fields_preset,
 )
 from evalvcr.diff import (
     diff_cassettes,
@@ -142,6 +143,7 @@ __all__ = [
     "pattern_normalizer",
     "unix_timestamp_normalizer",
     "uuid_normalizer",
+    "volatile_fields_preset",
     "canonical_json",
     "build_fingerprint_envelope",
     "compute_fingerprint",
