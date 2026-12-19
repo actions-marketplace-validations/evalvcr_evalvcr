@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import copy
 import fnmatch
 import importlib.util
 import inspect
@@ -23,6 +24,11 @@ from evalvcr.cassette import (
     CassetteMissError,
     CassetteVCR,
     sanitize_cassette_name,
+)
+from evalvcr.faults import (
+    DEFAULT_FAULT_SEED,
+    create_seeded_rng,
+    validate_fault_rules,
 )
 from evalvcr.normalizers import RequestNormalizer
 from evalvcr.report import build_report
@@ -99,11 +105,16 @@ def define_eval(
     cassette_dir: str | None = None,
     mode: str | None = None,
     request_normalizers: Sequence[RequestNormalizer] | None = None,
+    faults: Sequence[dict[str, Any]] | None = None,
+    fault_seed: int = DEFAULT_FAULT_SEED,
     columns: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None,
     file: str | None = None,
 ) -> dict[str, Any]:
     if trial_count < 1:
         raise ValueError("trial_count must be >= 1")
+    if faults is not None:
+        validate_fault_rules(faults)
+    create_seeded_rng(fault_seed)
     suite_def = {
         "id": str(uuid.uuid4()),
         "name": name,
@@ -120,6 +131,8 @@ def define_eval(
             "cassetteDir": cassette_dir,
             "mode": mode,
             "requestNormalizers": list(request_normalizers) if request_normalizers else None,
+            "faults": copy.deepcopy(list(faults)) if faults is not None else None,
+            "faultSeed": fault_seed,
             "columns": columns,
         },
     }
@@ -215,13 +228,33 @@ def _auto_trace_span(interaction: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _fault_trace_span(fault_event: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "spanId": str(uuid.uuid4()),
+        "name": f"{fault_event['kind']} {fault_event['provider']}",
+        "kind": _trace_kind(str(fault_event["kind"])),
+        "startMs": 0,
+        "durationMs": 0,
+        "status": "error",
+        "attributes": {
+            "provider": fault_event["provider"],
+            "target": fault_event["target"],
+            "evalvcr.fault.injected": True,
+            "evalvcr.fault.type": fault_event["faultType"],
+            "evalvcr.fault.id": fault_event["ruleId"],
+            "evalvcr.fault.attempt": fault_event["attempt"],
+            "evalvcr.fault.consumedInteraction": fault_event["consumedInteraction"],
+        },
+    }
+
+
 def _trial_interactions(vcr: CassetteVCR) -> list[dict[str, Any]]:
     if vcr.is_recording_effective_mode():
         return [item for item in vcr._captured if isinstance(item, dict)]
     return [
         vcr._recorded[idx]
         for idx in sorted(vcr._consumed_indices)
-        if idx < len(vcr._recorded)
+        if idx < len(vcr._recorded) and idx not in vcr._fault_consumed_indices
     ]
 
 
@@ -306,6 +339,8 @@ def _run_case(
             cassette_dir=resolved_cassette_dir,
             mode=effective_mode,
             request_normalizers=opts.get("requestNormalizers"),
+            faults=opts.get("faults"),
+            fault_seed=opts.get("faultSeed", DEFAULT_FAULT_SEED),
         )
         last_cassette_path = str(vcr.cassette_path)
 
@@ -317,9 +352,8 @@ def _run_case(
         error_msg: str | None = None
         trial_drift: dict[str, Any] | None = None
 
+        events_before = len(vcr._trace_events)
         try:
-            consumed_before = len(vcr._consumed_indices)
-            captured_before = len(vcr._captured)
             task = opts["task"]
             if inspect.iscoroutinefunction(task):
                 output = asyncio.run(task(case_data.get("input"), ctx))
@@ -327,18 +361,6 @@ def _run_case(
                 output = task(case_data.get("input"), ctx)
                 if inspect.iscoroutine(output):
                     output = asyncio.run(output)
-            if vcr.is_recording_effective_mode():
-                new_interactions = [
-                    item for item in vcr._captured[captured_before:] if isinstance(item, dict)
-                ]
-            else:
-                new_interactions = [
-                    vcr._recorded[idx]
-                    for idx in sorted(vcr._consumed_indices)
-                    if idx >= consumed_before and idx < len(vcr._recorded)
-                ]
-            for interaction in new_interactions:
-                traces.append(_auto_trace_span(interaction))
             vcr.save_if_dirty()
             vcr.verify_complete()
         except (CassetteDriftError, CassetteMissError) as exc:
@@ -368,6 +390,11 @@ def _run_case(
             has_unhandled = True
             error_msg = scrub_text(f"{type(exc).__name__}: {exc}")
         finally:
+            for ev_kind, ev_payload in vcr._trace_events[events_before:]:
+                if ev_kind == "fault":
+                    traces.append(_fault_trace_span(ev_payload))
+                else:
+                    traces.append(_auto_trace_span(ev_payload))
             _active_traces_var.reset(token)
 
         trial_duration = round((time.perf_counter() - trial_start) * 1000.0, 2)

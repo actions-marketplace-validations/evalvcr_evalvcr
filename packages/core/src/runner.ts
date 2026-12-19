@@ -14,6 +14,13 @@ import {
   sanitizeCassetteName,
   VCREngine,
 } from "./cassette.js";
+import {
+  createSeededRng,
+  getAppliedFaultMeta,
+  getFaultEventFromError,
+  validateFaultRules,
+  type FaultEvent,
+} from "./faults.js";
 import { scrubText } from "./scrub.js";
 import { createLocalStorage } from "./storage/index.js";
 import type {
@@ -125,6 +132,12 @@ function registerSuite<TInput, TOutput, TExpected>(
   name: string,
   options: EvalOptions<TInput, TOutput, TExpected>
 ): RegisteredEvalSuite {
+  if (options.faults !== undefined) {
+    validateFaultRules(options.faults);
+  }
+  if (options.faultSeed !== undefined) {
+    createSeededRng(options.faultSeed);
+  }
   const suite: RegisteredEvalSuite = {
     id: sanitizeCassetteName(`${name}-${registryState.suites.length + 1}`),
     name,
@@ -354,6 +367,16 @@ function definedAttributes(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function faultSpanAttributes(event: FaultEvent): Record<string, unknown> {
+  return {
+    "evalvcr.fault.injected": true,
+    "evalvcr.fault.type": event.faultType,
+    "evalvcr.fault.id": event.ruleId,
+    "evalvcr.fault.attempt": event.attempt,
+    "evalvcr.fault.consumedInteraction": event.consumedInteraction,
+  };
+}
+
 function wrapVcrWithUsage(
   vcr: VCREngine,
   totals: {
@@ -374,9 +397,36 @@ function wrapVcrWithUsage(
     get cassettePath() {
       return vcr.cassettePath;
     },
+    getFaultHistory() {
+      return vcr.getFaultHistory();
+    },
     async interact(input: VCRInteractionInput) {
       const spanStart = performance.now();
-      const interaction = await vcr.interact(input);
+      let interaction;
+      try {
+        interaction = await vcr.interact(input);
+      } catch (err) {
+        const activeTrace = traceStorage.getStore();
+        const faultEvent = getFaultEventFromError(err);
+        if (activeTrace && faultEvent) {
+          const attributes = definedAttributes({
+            provider: faultEvent.provider,
+            target: faultEvent.target,
+            ...faultSpanAttributes(faultEvent),
+          });
+          activeTrace.spans.push({
+            spanId: randomUUID(),
+            name: `${faultEvent.kind} ${faultEvent.provider}`,
+            kind: spanKindForInteraction(faultEvent.kind),
+            startMs: Math.max(0, spanStart - activeTrace.startMs),
+            durationMs: Math.max(0, round4(performance.now() - spanStart)),
+            status: "error",
+            ...(attributes ? { attributes } : {}),
+          });
+        }
+        throw err;
+      }
+      const faultMeta = getAppliedFaultMeta(interaction);
       const u: CassetteInteractionUsageV1 | undefined = interaction.usage;
       if (u) {
         totals.hasUsage = true;
@@ -414,9 +464,11 @@ function wrapVcrWithUsage(
           streamChunkCount: Array.isArray(interaction.response.sdk?.chunks)
             ? interaction.response.sdk.chunks.length
             : undefined,
+          ...(faultMeta ? faultSpanAttributes(faultMeta.event) : {}),
         });
         const httpStatus = interaction.response.status;
         const spanStatus =
+          faultMeta ||
           interaction.response.error ||
           interaction.response.mcp?.error ||
           (typeof httpStatus === "number" && httpStatus >= 400)
@@ -717,6 +769,12 @@ export async function runEvals(
           mode: suiteMode,
           ...(suite.options.requestNormalizers
             ? { requestNormalizers: suite.options.requestNormalizers }
+            : {}),
+          ...(suite.options.faults !== undefined
+            ? { faults: suite.options.faults }
+            : {}),
+          ...(suite.options.faultSeed !== undefined
+            ? { faultSeed: suite.options.faultSeed }
             : {}),
         });
         caseCassettePath = vcr.cassettePath;

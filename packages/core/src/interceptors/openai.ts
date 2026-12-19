@@ -9,14 +9,17 @@ import type {
   VCRController,
 } from "../types.js";
 import {
+  assertNoNonStreamSdkFault,
   cloneReplayValue,
   collectAsyncChunks,
   getInterceptedOrFailClosed,
   getRecordedStreamChunks,
+  getStreamFaultError,
   isAsyncIterable,
   parseToolArgsJson,
   rejectUninterceptedMethod,
   replayAsyncChunks,
+  shouldReplayAsSdkStream,
 } from "./stream-utils.js";
 
 export interface OpenAIClientLike {
@@ -399,9 +402,14 @@ export function wrapOpenAI<T extends OpenAIClientLike>(
                 },
               });
 
-              if (isStream || Array.isArray(interaction.response.sdk?.chunks)) {
-                return replayAsyncChunks(getRecordedStreamChunks(interaction));
+              if (shouldReplayAsSdkStream(interaction, isStream)) {
+                const truncErr = getStreamFaultError(interaction);
+                return replayAsyncChunks(
+                  getRecordedStreamChunks(interaction),
+                  truncErr
+                );
               }
+              assertNoNonStreamSdkFault(interaction);
               if (
                 interaction.response.body &&
                 typeof interaction.response.body === "object"
@@ -520,9 +528,14 @@ export function wrapOpenAI<T extends OpenAIClientLike>(
                 },
               });
 
-              if (isStream || Array.isArray(interaction.response.sdk?.chunks)) {
-                return replayAsyncChunks(getRecordedStreamChunks(interaction));
+              if (shouldReplayAsSdkStream(interaction, isStream)) {
+                const truncErr = getStreamFaultError(interaction);
+                return replayAsyncChunks(
+                  getRecordedStreamChunks(interaction),
+                  truncErr
+                );
               }
+              assertNoNonStreamSdkFault(interaction);
               if (
                 interaction.response.body &&
                 typeof interaction.response.body === "object"

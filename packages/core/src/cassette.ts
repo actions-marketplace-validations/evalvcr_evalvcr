@@ -15,6 +15,13 @@ import {
   validateCassetteV1,
 } from "./schemas.js";
 import { applyRequestNormalizers } from "./normalizers.js";
+import {
+  createFaultError,
+  DEFAULT_FAULT_SEED,
+  FaultEngine,
+  type FaultEvent,
+  type FaultRule,
+} from "./faults.js";
 import { scrubText, scrubTextDetailed, scrubValue, scrubValueDetailed } from "./scrub.js";
 import type {
   CassetteInteractionRequestV1,
@@ -38,6 +45,8 @@ export interface VCREngineOptions {
   saveOnError?: boolean;
   allowFallbackMatch?: boolean;
   requestNormalizers?: RequestNormalizer[];
+  faults?: readonly FaultRule[];
+  faultSeed?: number;
   sdkVersion?: string;
   metadata?: Record<string, unknown>;
 }
@@ -420,6 +429,7 @@ export class VCREngine implements VCRController {
   private readonly saveOnError: boolean;
   private readonly allowFallbackMatch: boolean;
   private readonly requestNormalizers: readonly RequestNormalizer[];
+  private readonly faultEngine: FaultEngine;
   private readonly sdkVersion: string;
   private readonly metadata?: Record<string, unknown>;
 
@@ -444,6 +454,10 @@ export class VCREngine implements VCRController {
     this.requestNormalizers = options.requestNormalizers
       ? [...options.requestNormalizers]
       : [];
+    this.faultEngine = new FaultEngine(
+      options.faults ?? [],
+      options.faultSeed ?? DEFAULT_FAULT_SEED
+    );
     this.sdkVersion = options.sdkVersion ?? EVALVCR_VERSION;
     this.metadata = options.metadata;
 
@@ -540,6 +554,43 @@ export class VCREngine implements VCRController {
         normalized
       ),
     };
+  }
+
+  private async evaluateReplayFault(params: {
+    slotIndex: number;
+    kind: InteractionKind;
+    provider: string;
+    request: CassetteInteractionRequestV1;
+    recorded: CassetteInteractionV1;
+    strict: boolean;
+  }): Promise<CassetteInteractionV1 | null> {
+    const fault = this.faultEngine.evaluate({
+      slotIndex: params.slotIndex,
+      kind: params.kind,
+      provider: params.provider,
+      request: params.request,
+      recorded: params.recorded,
+    });
+    if (!fault) {
+      return null;
+    }
+    if (fault.consumeInteraction) {
+      if (params.strict) {
+        this.cursor += 1;
+      }
+      this.consumedIndices.add(params.slotIndex);
+    }
+    if (fault.action.type === "timeout") {
+      const delayMs = fault.action.delayMs ?? 0;
+      if (delayMs > 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+      }
+      throw createFaultError({ event: fault.event, action: fault.action });
+    }
+    if (!fault.syntheticInteraction) {
+      throw new Error(`Fault rule "${fault.event.ruleId}" produced no synthetic interaction`);
+    }
+    return fault.syntheticInteraction;
   }
 
   async interact(input: VCRInteractionInput): Promise<CassetteInteractionV1> {
@@ -649,9 +700,9 @@ export class VCREngine implements VCRController {
 
     if (this.mode === "strict") {
       const seq = this.cursor;
-      this.cursor += 1;
 
       if (seq >= this.recorded.length) {
+        this.cursor += 1;
         const driftErr = new CassetteDriftError({
           cassetteName: this.name,
           seq,
@@ -678,6 +729,7 @@ export class VCREngine implements VCRController {
       const expectedComp = this.recordedComparison(recordedItem);
 
       if (expectedComp.fingerprint !== fingerprint) {
+        this.cursor += 1;
         const expectedEnv =
           this.requestNormalizers.length > 0
             ? buildFingerprintEnvelopeFromScrubbed(
@@ -721,6 +773,19 @@ export class VCREngine implements VCRController {
         throw driftErr;
       }
 
+      const faulted = await this.evaluateReplayFault({
+        slotIndex: seq,
+        kind: input.kind,
+        provider: input.provider,
+        request: effectiveReq,
+        recorded: recordedItem,
+        strict: true,
+      });
+      if (faulted) {
+        return faulted;
+      }
+
+      this.cursor += 1;
       this.consumedIndices.add(seq);
       return recordedItem;
     }
@@ -843,8 +908,24 @@ export class VCREngine implements VCRController {
       });
     }
 
+    const faulted = await this.evaluateReplayFault({
+      slotIndex: matchedIndex,
+      kind: input.kind,
+      provider: input.provider,
+      request: effectiveReq,
+      recorded: this.recorded[matchedIndex],
+      strict: false,
+    });
+    if (faulted) {
+      return faulted;
+    }
+
     this.consumedIndices.add(matchedIndex);
     return this.recorded[matchedIndex];
+  }
+
+  getFaultHistory(): FaultEvent[] {
+    return this.faultEngine.getHistory();
   }
 
   verifyComplete(): void {

@@ -9,13 +9,16 @@ import type {
   VCRController,
 } from "../types.js";
 import {
+  assertNoNonStreamSdkFault,
   cloneReplayValue,
   collectAsyncChunks,
   getInterceptedOrFailClosed,
   getRecordedStreamChunks,
+  getStreamFaultError,
   isAsyncIterable,
   parseToolArgsJson,
   replayAsyncChunks,
+  shouldReplayAsSdkStream,
 } from "./stream-utils.js";
 
 export interface AnthropicClientLike {
@@ -282,11 +285,14 @@ export function wrapAnthropic<T extends AnthropicClientLike>(
             },
           });
 
-          if (isStream || Array.isArray(interaction.response.sdk?.chunks)) {
+          if (shouldReplayAsSdkStream(interaction, isStream)) {
+            const truncErr = getStreamFaultError(interaction);
             return replayAsyncChunks<Record<string, unknown>>(
-              getRecordedStreamChunks(interaction)
+              getRecordedStreamChunks(interaction),
+              truncErr
             );
           }
+          assertNoNonStreamSdkFault(interaction);
           if (
             interaction.response.body &&
             typeof interaction.response.body === "object"
@@ -349,18 +355,22 @@ export function wrapAnthropic<T extends AnthropicClientLike>(
           return {
             async *[Symbol.asyncIterator]() {
               const interaction = await ensureInteraction();
+              const truncErr = getStreamFaultError(interaction);
               for await (const chunk of replayAsyncChunks<Record<string, unknown>>(
-                getRecordedStreamChunks(interaction)
+                getRecordedStreamChunks(interaction),
+                truncErr
               )) {
                 yield chunk;
               }
             },
             async finalText(): Promise<string> {
               const interaction = await ensureInteraction();
+              assertNoNonStreamSdkFault(interaction);
               return interaction.response.sdk?.text ?? "";
             },
             async finalMessage(): Promise<Record<string, unknown>> {
               const interaction = await ensureInteraction();
+              assertNoNonStreamSdkFault(interaction);
               const recordedBody = interaction.response.body;
               if (
                 recordedBody &&
@@ -486,8 +496,10 @@ export function wrapClaudeAgent<T extends ClaudeAgentRunnerLike>(
             },
           });
 
+          const truncErr = getStreamFaultError(interaction);
           for await (const ev of replayAsyncChunks<Record<string, unknown>>(
-            getRecordedStreamChunks(interaction)
+            getRecordedStreamChunks(interaction),
+            truncErr
           )) {
             yield ev;
           }
