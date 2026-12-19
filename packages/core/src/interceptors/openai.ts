@@ -9,35 +9,31 @@ import type {
   VCRController,
 } from "../types.js";
 import {
+  assertNoNonStreamSdkFault,
   cloneReplayValue,
   collectAsyncChunks,
   getInterceptedOrFailClosed,
   getRecordedStreamChunks,
+  getStreamFaultError,
   isAsyncIterable,
   parseToolArgsJson,
   rejectUninterceptedMethod,
   replayAsyncChunks,
+  shouldReplayAsSdkStream,
 } from "./stream-utils.js";
 
 export interface OpenAIClientLike {
   chat?: {
     completions: {
-      create: (
-        params: Record<string, unknown>,
-        options?: unknown
-      ) => Promise<unknown>;
-      [key: string]: unknown;
+      // Method syntax keeps parameter checking bivariant for real OpenAI SDK classes under strictFunctionTypes.
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      create(params: any, ...args: any[]): PromiseLike<unknown>;
     };
-    [key: string]: unknown;
   };
   responses?: {
-    create: (
-      params: Record<string, unknown>,
-      options?: unknown
-    ) => Promise<unknown>;
-    [key: string]: unknown;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    create(params: any, ...args: any[]): PromiseLike<unknown>;
   };
-  [key: string]: unknown;
 }
 
 interface PendingToolCall {
@@ -406,9 +402,14 @@ export function wrapOpenAI<T extends OpenAIClientLike>(
                 },
               });
 
-              if (isStream || Array.isArray(interaction.response.sdk?.chunks)) {
-                return replayAsyncChunks(getRecordedStreamChunks(interaction));
+              if (shouldReplayAsSdkStream(interaction, isStream)) {
+                const truncErr = getStreamFaultError(interaction);
+                return replayAsyncChunks(
+                  getRecordedStreamChunks(interaction),
+                  truncErr
+                );
               }
+              assertNoNonStreamSdkFault(interaction);
               if (
                 interaction.response.body &&
                 typeof interaction.response.body === "object"
@@ -527,9 +528,14 @@ export function wrapOpenAI<T extends OpenAIClientLike>(
                 },
               });
 
-              if (isStream || Array.isArray(interaction.response.sdk?.chunks)) {
-                return replayAsyncChunks(getRecordedStreamChunks(interaction));
+              if (shouldReplayAsSdkStream(interaction, isStream)) {
+                const truncErr = getStreamFaultError(interaction);
+                return replayAsyncChunks(
+                  getRecordedStreamChunks(interaction),
+                  truncErr
+                );
               }
+              assertNoNonStreamSdkFault(interaction);
               if (
                 interaction.response.body &&
                 typeof interaction.response.body === "object"

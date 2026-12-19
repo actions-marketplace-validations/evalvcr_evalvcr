@@ -17,6 +17,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any
 
 from evalvcr.cassette import CassetteVCR, canonical_json
+from evalvcr.faults import create_fault_error, get_applied_fault_meta
 from evalvcr.scrub import scrub_text, scrub_value
 
 _json_dumps = json.dumps
@@ -321,6 +322,35 @@ def _is_utf8_encoding(encoding: str) -> bool:
         return False
 
 
+_BINARY_MIME_TYPES: frozenset[str] = frozenset(
+    {
+        "application/octet-stream",
+        "application/pdf",
+        "application/zip",
+        "application/gzip",
+        "application/x-gzip",
+        "application/wasm",
+        "application/protobuf",
+        "application/x-protobuf",
+        "application/grpc",
+        "application/msgpack",
+        "application/cbor",
+    }
+)
+
+
+def _is_binary_content_type(headers: Mapping[str, str]) -> bool:
+    for k, v in headers.items():
+        if k.lower() == "content-type":
+            mime = v.split(";", 1)[0].strip().lower()
+            if mime == "image/svg+xml":
+                return False
+            if mime.startswith(("image/", "audio/", "video/", "font/")):
+                return True
+            return mime in _BINARY_MIME_TYPES
+    return False
+
+
 def _is_json_content_type(headers: Mapping[str, str]) -> bool:
     for k, v in headers.items():
         if k.lower() == "content-type":
@@ -466,7 +496,8 @@ def _build_stream_response_record(
             }
 
     # 2) UTF-8 lossless per-chunk path (most SSE/NDJSON/API streams)
-    utf8_chunks = _chunks_roundtrip_utf8(raw_chunks) if is_utf8 else None
+    is_binary_ct = _is_binary_content_type(headers)
+    utf8_chunks = _chunks_roundtrip_utf8(raw_chunks) if (is_utf8 and not is_binary_ct) else None
     if utf8_chunks is not None:
         if scrub_enabled and len(utf8_chunks) > 1:
             scrubbed_joined = scrub_text(decoded_joined)
@@ -508,20 +539,29 @@ def _build_buffered_response_record(
 ) -> dict[str, Any]:
     encoding = _encoding_from_headers(headers)
     is_utf8 = _is_utf8_encoding(encoding)
-    decoded = raw_bytes.decode(encoding, errors="replace")
-    is_json, parsed = _try_parse_json(decoded)
+    is_binary_ct = _is_binary_content_type(headers)
 
-    if is_json:
-        body_value: Any = parsed
-        response_dict: dict[str, Any] = {
+    if not raw_bytes:
+        resp_empty: dict[str, Any] = {
             "status": status_code,
             "headers": headers,
-            "body": body_value,
         }
-        return {"response": response_dict}
+        if not _is_json_content_type(headers):
+            resp_empty["body"] = ""
+        return {"response": resp_empty}
 
-    # Preserve non-UTF-8/binary buffered bodies losslessly when no secrets were redacted
-    if not is_utf8 and raw_bytes:
+    is_valid_utf8 = is_utf8 and (_chunks_roundtrip_utf8([raw_bytes]) is not None)
+    if not is_utf8 or not is_valid_utf8 or is_binary_ct:
+        decoded = raw_bytes.decode(encoding, errors="replace")
+        if is_utf8 and not is_valid_utf8:
+            return {
+                "response": {
+                    "status": status_code,
+                    "headers": headers,
+                    "body": "",
+                    "sdk": {"chunks": _encode_base64_chunks([raw_bytes])},
+                }
+            }
         scrubbed = scrub_text(decoded) if scrub_enabled else decoded
         if not scrub_enabled or scrubbed == decoded:
             return {
@@ -543,6 +583,18 @@ def _build_buffered_response_record(
             }
         }
 
+    decoded = raw_bytes.decode(encoding, errors="replace")
+    is_json, parsed = _try_parse_json(decoded)
+
+    if is_json:
+        body_value: Any = parsed
+        response_dict: dict[str, Any] = {
+            "status": status_code,
+            "headers": headers,
+            "body": body_value,
+        }
+        return {"response": response_dict}
+
     return {
         "response": {
             "status": status_code,
@@ -556,6 +608,8 @@ def _extract_replay_chunks(
     response: dict[str, Any],
     encoding: str,
     headers: Mapping[str, str],
+    *,
+    raw_body: bool = False,
 ) -> list[bytes]:
     sdk = response.get("sdk")
     if isinstance(sdk, dict) and isinstance(sdk.get("chunks"), list):
@@ -576,11 +630,11 @@ def _extract_replay_chunks(
     is_json_ct = _is_json_content_type(headers)
     if body is None:
         return [b"null"] if is_json_ct else []
-    if body == "":
-        return []
     if isinstance(body, str):
-        if is_json_ct:
+        if is_json_ct and not raw_body:
             return [_json_dumps(body, ensure_ascii=False).encode(encoding)]
+        if body == "":
+            return []
         return [body.encode(encoding, errors="replace")]
     return [_json_dumps(body, ensure_ascii=False).encode(encoding)]
 
@@ -600,6 +654,7 @@ class AsyncVCRHttpResponse:
         live_response: Any = None,
         live_close: Callable[[Any, Any, Any], Awaitable[None]] | None = None,
         on_record_complete: Callable[[list[bytes]], None] | None = None,
+        truncation_error: Exception | None = None,
     ) -> None:
         self.status_code = int(status_code)
         self.headers = _CaseInsensitiveHeaders(headers)
@@ -608,12 +663,15 @@ class AsyncVCRHttpResponse:
         self.encoding = _encoding_from_headers(self.headers)
         self._pre_read = pre_read
         self._chunks: list[bytes] = list(chunks or [])
-        self._content_cache: bytes | None = b"".join(self._chunks) if pre_read else None
-        self.is_stream_consumed = pre_read
-        self.is_closed = pre_read
+        self._content_cache: bytes | None = (
+            b"".join(self._chunks) if pre_read and truncation_error is None else None
+        )
+        self.is_stream_consumed = pre_read and truncation_error is None
+        self.is_closed = pre_read and truncation_error is None
         self._live_response = live_response
         self._live_close = live_close
         self._on_record_complete = on_record_complete
+        self._truncation_error = truncation_error
         self._live_captured: list[bytes] = []
         self._live_failed = False
         self._record_committed = False
@@ -727,6 +785,9 @@ class AsyncVCRHttpResponse:
                 for offset in range(0, len(raw), chunk_size):
                     self._ensure_readable()
                     yield raw[offset : offset + chunk_size]
+        if self._truncation_error is not None:
+            self.is_stream_consumed = True
+            raise self._truncation_error
         if self._content_cache is None:
             self._content_cache = b"".join(collected)
         self.is_stream_consumed = True
@@ -829,6 +890,8 @@ class AsyncVCRHttpResponse:
         tb: Any = None,
     ) -> None:
         self.is_closed = True
+        if not self._pre_read:
+            self._chunks = []
         if commit and not self._live_failed:
             self._commit_if_needed()
         await self._close_live_upstream(exc_type, exc, tb)
@@ -989,11 +1052,23 @@ class AsyncVCRHttpClient:
         request_meta: _AsyncVCRRequest,
         pre_read: bool,
     ) -> AsyncVCRHttpResponse:
+        fault_meta = get_applied_fault_meta(interaction)
+        raw_body = fault_meta is not None and fault_meta.action["type"] == "malformed_json"
+        trunc_err = (
+            create_fault_error(fault_meta)
+            if (fault_meta is not None and fault_meta.action["type"] == "truncated_stream")
+            else None
+        )
         resp_data = interaction.get("response") if isinstance(interaction.get("response"), dict) else {}
         status_code = int(resp_data.get("status", 200))
         headers = _extract_headers_dict(resp_data.get("headers"), strip_hop_by_hop=True)
         encoding = _encoding_from_headers(headers)
-        chunks = _extract_replay_chunks(resp_data, encoding, headers)
+        sdk_block = resp_data.get("sdk")
+        has_sdk_chunks = isinstance(sdk_block, dict) and isinstance(sdk_block.get("chunks"), list)
+        chunks = _extract_replay_chunks(resp_data, encoding, headers, raw_body=raw_body)
+        if fault_meta is not None and trunc_err is not None and not has_sdk_chunks:
+            keep_chunks = int(fault_meta.action["keepChunks"])
+            chunks = chunks[:keep_chunks]
         target_url = str(interaction.get("request", {}).get("target", request_meta.url))
         return AsyncVCRHttpResponse(
             status_code=status_code,
@@ -1001,7 +1076,8 @@ class AsyncVCRHttpClient:
             chunks=chunks,
             url=target_url,
             request=request_meta,
-            pre_read=pre_read,
+            pre_read=pre_read if trunc_err is None else False,
+            truncation_error=trunc_err,
         )
 
     def _wrap_live_streaming_response(
@@ -1112,7 +1188,10 @@ class AsyncVCRHttpClient:
             )
 
         interaction = await self._vcr.ainteract("http.fetch", eff_provider, req_payload, _execute)
-        return self._interaction_to_response(interaction, request_meta=meta_req, pre_read=True)
+        resp = self._interaction_to_response(interaction, request_meta=meta_req, pre_read=True)
+        if resp._truncation_error is not None:
+            await resp.aread()
+        return resp
 
     def stream(
         self,
@@ -1270,9 +1349,12 @@ class AsyncVCRHttpClient:
             )
 
         interaction = await self._vcr.ainteract("http.fetch", eff_provider, req_payload, _execute)
-        return self._interaction_to_response(
+        resp = self._interaction_to_response(
             interaction, request_meta=meta_req, pre_read=not stream
         )
+        if not stream and resp._truncation_error is not None:
+            await resp.aread()
+        return resp
 
     async def get(self, url: Any, **kwargs: Any) -> AsyncVCRHttpResponse:
         return await self.request("GET", url, **kwargs)

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import copy
 import fnmatch
 import importlib.util
 import inspect
@@ -23,6 +24,11 @@ from evalvcr.cassette import (
     CassetteMissError,
     CassetteVCR,
     sanitize_cassette_name,
+)
+from evalvcr.faults import (
+    DEFAULT_FAULT_SEED,
+    create_seeded_rng,
+    validate_fault_rules,
 )
 from evalvcr.normalizers import RequestNormalizer
 from evalvcr.report import build_report
@@ -99,11 +105,16 @@ def define_eval(
     cassette_dir: str | None = None,
     mode: str | None = None,
     request_normalizers: Sequence[RequestNormalizer] | None = None,
+    faults: Sequence[dict[str, Any]] | None = None,
+    fault_seed: int = DEFAULT_FAULT_SEED,
     columns: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None,
     file: str | None = None,
 ) -> dict[str, Any]:
     if trial_count < 1:
         raise ValueError("trial_count must be >= 1")
+    if faults is not None:
+        validate_fault_rules(faults)
+    create_seeded_rng(fault_seed)
     suite_def = {
         "id": str(uuid.uuid4()),
         "name": name,
@@ -120,6 +131,8 @@ def define_eval(
             "cassetteDir": cassette_dir,
             "mode": mode,
             "requestNormalizers": list(request_normalizers) if request_normalizers else None,
+            "faults": copy.deepcopy(list(faults)) if faults is not None else None,
+            "faultSeed": fault_seed,
             "columns": columns,
         },
     }
@@ -215,13 +228,33 @@ def _auto_trace_span(interaction: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _fault_trace_span(fault_event: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "spanId": str(uuid.uuid4()),
+        "name": f"{fault_event['kind']} {fault_event['provider']}",
+        "kind": _trace_kind(str(fault_event["kind"])),
+        "startMs": 0,
+        "durationMs": 0,
+        "status": "error",
+        "attributes": {
+            "provider": fault_event["provider"],
+            "target": fault_event["target"],
+            "evalvcr.fault.injected": True,
+            "evalvcr.fault.type": fault_event["faultType"],
+            "evalvcr.fault.id": fault_event["ruleId"],
+            "evalvcr.fault.attempt": fault_event["attempt"],
+            "evalvcr.fault.consumedInteraction": fault_event["consumedInteraction"],
+        },
+    }
+
+
 def _trial_interactions(vcr: CassetteVCR) -> list[dict[str, Any]]:
     if vcr.is_recording_effective_mode():
         return [item for item in vcr._captured if isinstance(item, dict)]
     return [
         vcr._recorded[idx]
         for idx in sorted(vcr._consumed_indices)
-        if idx < len(vcr._recorded)
+        if idx < len(vcr._recorded) and idx not in vcr._fault_consumed_indices
     ]
 
 
@@ -306,6 +339,8 @@ def _run_case(
             cassette_dir=resolved_cassette_dir,
             mode=effective_mode,
             request_normalizers=opts.get("requestNormalizers"),
+            faults=opts.get("faults"),
+            fault_seed=opts.get("faultSeed", DEFAULT_FAULT_SEED),
         )
         last_cassette_path = str(vcr.cassette_path)
 
@@ -317,9 +352,8 @@ def _run_case(
         error_msg: str | None = None
         trial_drift: dict[str, Any] | None = None
 
+        events_before = len(vcr._trace_events)
         try:
-            consumed_before = len(vcr._consumed_indices)
-            captured_before = len(vcr._captured)
             task = opts["task"]
             if inspect.iscoroutinefunction(task):
                 output = asyncio.run(task(case_data.get("input"), ctx))
@@ -327,18 +361,6 @@ def _run_case(
                 output = task(case_data.get("input"), ctx)
                 if inspect.iscoroutine(output):
                     output = asyncio.run(output)
-            if vcr.is_recording_effective_mode():
-                new_interactions = [
-                    item for item in vcr._captured[captured_before:] if isinstance(item, dict)
-                ]
-            else:
-                new_interactions = [
-                    vcr._recorded[idx]
-                    for idx in sorted(vcr._consumed_indices)
-                    if idx >= consumed_before and idx < len(vcr._recorded)
-                ]
-            for interaction in new_interactions:
-                traces.append(_auto_trace_span(interaction))
             vcr.save_if_dirty()
             vcr.verify_complete()
         except (CassetteDriftError, CassetteMissError) as exc:
@@ -368,6 +390,11 @@ def _run_case(
             has_unhandled = True
             error_msg = scrub_text(f"{type(exc).__name__}: {exc}")
         finally:
+            for ev_kind, ev_payload in vcr._trace_events[events_before:]:
+                if ev_kind == "fault":
+                    traces.append(_fault_trace_span(ev_payload))
+                else:
+                    traces.append(_auto_trace_span(ev_payload))
             _active_traces_var.reset(token)
 
         trial_duration = round((time.perf_counter() - trial_start) * 1000.0, 2)
@@ -538,6 +565,9 @@ def run_evals(
     has_unhandled_exception = False
     has_cassette_failure = False
 
+    prepared_suites: list[tuple[dict[str, Any], str, str, float, list[tuple[int, dict[str, Any]]], int]] = []
+    seen_cassette_paths: dict[str, tuple[str, str, bool, str]] = {}
+
     for suite_def in selected_suites:
         opts = suite_def["options"]
         suite_mode = mode if mode_explicit else (opts.get("mode") or mode)
@@ -551,31 +581,90 @@ def run_evals(
             if threshold is not None
             else float(opts.get("scoreThreshold", 0.7))
         )
+        trial_count = int(opts["trialCount"])
 
         raw_data = opts["data"]
         cases_data: list[dict[str, Any]] = (
             list(raw_data()) if callable(raw_data) else list(raw_data or [])
         )
-        eligible_cases = [c for c in cases_data if not c.get("skip")]
-        case_has_only = any(c.get("only") for c in eligible_cases)
-        selected_cases = [
-            c for c in eligible_cases if not case_has_only or c.get("only")
+        indexed_cases = list(enumerate(cases_data))
+        eligible_cases = [(i, c) for i, c in indexed_cases if not c.get("skip")]
+        case_has_only = any(c.get("only") for _, c in eligible_cases)
+        selected_entries = [
+            (i, c) for i, c in eligible_cases if not case_has_only or c.get("only")
         ]
 
+        seen_case_names: set[str] = set()
+        for raw_index, case_data in selected_entries:
+            case_name = str(case_data.get("name") or f"case-{raw_index + 1}")
+            if case_name in seen_case_names:
+                raise ValueError(
+                    f'Duplicate eval case name "{case_name}" in suite "{suite_def["name"]}". '
+                    "Case names must be unique to avoid cassette collisions."
+                )
+            seen_case_names.add(case_name)
+
+            explicit = bool(case_data.get("cassette"))
+            if explicit:
+                base_cassette_name = str(case_data["cassette"])
+            elif opts.get("cassette"):
+                base_cassette_name = str(opts["cassette"])
+                if len(cases_data) > 1:
+                    base_cassette_name = f"{base_cassette_name}--{case_name}"
+            else:
+                base_cassette_name = f"{suite_def['name']}--{case_name}"
+
+            for trial_idx in range(trial_count):
+                trial_cassette_name = (
+                    base_cassette_name
+                    if trial_count == 1
+                    else f"{base_cassette_name}-trial-{trial_idx + 1}"
+                )
+                sanitized = sanitize_cassette_name(trial_cassette_name)
+                resolved_path = (Path(resolved_dir) / f"{sanitized}.evalvcr.json").resolve()
+                path_key = os.path.normcase(str(resolved_path))
+                prev = seen_cassette_paths.get(path_key)
+                if prev is not None:
+                    prev_suite, prev_case, prev_explicit, prev_mode = prev
+                    allow_shared_ro = (
+                        prev_explicit
+                        and explicit
+                        and prev_mode not in ("record", "auto")
+                        and suite_mode not in ("record", "auto")
+                    )
+                    if not allow_shared_ro:
+                        raise ValueError(
+                            f'Colliding cassette path "{sanitized}.evalvcr.json" between '
+                            f'"{prev_suite} / {prev_case}" and "{suite_def["name"]} / {case_name}". '
+                            "Use distinct case or cassette names."
+                        )
+                else:
+                    seen_cassette_paths[path_key] = (
+                        str(suite_def["name"]),
+                        case_name,
+                        explicit,
+                        str(suite_mode),
+                    )
+
+        prepared_suites.append(
+            (suite_def, suite_mode, resolved_dir, suite_threshold, selected_entries, len(cases_data))
+        )
+
+    for suite_def, suite_mode, resolved_dir, suite_threshold, selected_entries, total_case_count in prepared_suites:
+        opts = suite_def["options"]
         suite_start = time.perf_counter()
         report_cases: list[dict[str, Any]] = []
         suite_copy = dict(suite_def)
         suite_copy["options"] = dict(opts, scoreThreshold=suite_threshold)
 
-        for idx, case_data in enumerate(selected_cases):
-            raw_index = cases_data.index(case_data) if case_data in cases_data else idx
+        for raw_index, case_data in selected_entries:
             case_entry, case_unhandled, case_cassette_fail = _run_case(
                 suite_copy,
                 case_data,
                 raw_index,
                 effective_mode=suite_mode,
                 cassette_dir=resolved_dir,
-                case_count=len(cases_data),
+                case_count=total_case_count,
             )
             if case_unhandled:
                 has_unhandled_exception = True

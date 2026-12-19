@@ -93,6 +93,24 @@ from evalvcr.scrub import (
 )
 
 from evalvcr._version import __version__
+from evalvcr.faults import (
+    DEFAULT_FAULT_SEED,
+    MAX_FAULT_DELAY_MS,
+    AppliedFaultMeta,
+    EvalVCRFaultError,
+    EvalVCRTimeoutFaultError,
+    FaultEngine,
+    create_fault_error,
+    create_seeded_rng,
+    get_applied_fault_meta,
+    malformed_json_fault,
+    mcp_tool_error_fault,
+    rate_limit_fault,
+    service_unavailable_fault,
+    timeout_fault,
+    truncated_stream_fault,
+    validate_fault_rules,
+)
 from evalvcr.normalizers import (
     apply_request_normalizers,
     field_normalizer,
@@ -109,6 +127,17 @@ from evalvcr.diff import (
     format_cassette_diff_pretty,
 )
 from evalvcr.init_project import init_project
+from evalvcr.mcp_server import (
+    EVALVCR_MCP_TOOLS,
+    MCP_PROTOCOL_VERSION,
+    SUPPORTED_MCP_PROTOCOL_VERSIONS,
+    McpRpcError,
+    McpServer,
+    McpToolExecutionError,
+    create_mcp_server,
+    diff_reports,
+    run_mcp_stdio_server,
+)
 from evalvcr.verify import (
     discover_verify_targets,
     format_verify_pretty,
@@ -119,6 +148,15 @@ from evalvcr.verify import (
 __all__ = [
     "__version__",
     "init_project",
+    "MCP_PROTOCOL_VERSION",
+    "SUPPORTED_MCP_PROTOCOL_VERSIONS",
+    "EVALVCR_MCP_TOOLS",
+    "McpRpcError",
+    "McpToolExecutionError",
+    "McpServer",
+    "create_mcp_server",
+    "diff_reports",
+    "run_mcp_stdio_server",
     "discover_verify_targets",
     "verify_artifact_file",
     "verify_artifacts",
@@ -156,6 +194,22 @@ __all__ = [
     "CassetteMissError",
     "CassetteDriftError",
     "InvalidCassetteError",
+    "DEFAULT_FAULT_SEED",
+    "MAX_FAULT_DELAY_MS",
+    "AppliedFaultMeta",
+    "EvalVCRFaultError",
+    "EvalVCRTimeoutFaultError",
+    "FaultEngine",
+    "create_fault_error",
+    "create_seeded_rng",
+    "get_applied_fault_meta",
+    "validate_fault_rules",
+    "rate_limit_fault",
+    "service_unavailable_fault",
+    "timeout_fault",
+    "truncated_stream_fault",
+    "mcp_tool_error_fault",
+    "malformed_json_fault",
     "CassetteVCR",
     "VCREngine",
     "with_vcr",

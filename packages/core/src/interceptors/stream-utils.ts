@@ -3,6 +3,8 @@
 // packages/core/src/interceptors/stream-utils.ts
 // language: TypeScript | runtime: Node >= 20 (ESM) | shared async-stream capture & replay helpers
 
+import { createFaultError, getAppliedFaultMeta } from "../faults.js";
+
 export function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
   return (
     typeof value === "object" &&
@@ -47,11 +49,81 @@ export async function collectAsyncChunks(raw: unknown): Promise<unknown[]> {
 }
 
 export async function* replayAsyncChunks<T = unknown>(
-  chunks: ReadonlyArray<unknown>
+  chunks: ReadonlyArray<unknown>,
+  truncationError?: Error
 ): AsyncIterable<T> {
   for (const chunk of chunks) {
     yield cloneReplayValue(chunk) as T;
   }
+  if (truncationError !== undefined) {
+    throw truncationError;
+  }
+}
+
+export function createTruncatedReadableStream<T = unknown>(
+  chunks: ReadonlyArray<unknown>,
+  truncationError?: Error
+): ReadableStream<T> {
+  let index = 0;
+  let cancelled = false;
+  let remaining: ReadonlyArray<unknown> = chunks;
+  let pendingError = truncationError;
+  return new ReadableStream<T>({
+    pull(controller) {
+      if (cancelled) {
+        return;
+      }
+      if (index < remaining.length) {
+        controller.enqueue(cloneReplayValue(remaining[index]) as T);
+        index += 1;
+        return;
+      }
+      const err = pendingError;
+      pendingError = undefined;
+      remaining = [];
+      if (err !== undefined) {
+        controller.error(err);
+      } else {
+        controller.close();
+      }
+    },
+    cancel() {
+      cancelled = true;
+      remaining = [];
+      pendingError = undefined;
+    },
+  }, { highWaterMark: 0 });
+}
+
+export function shouldReplayAsSdkStream(
+  interaction: { response: { sdk?: { chunks?: unknown[] } } },
+  isStream: boolean
+): boolean {
+  if (isStream) {
+    return true;
+  }
+  if (getAppliedFaultMeta(interaction)) {
+    return false;
+  }
+  return Array.isArray(interaction.response.sdk?.chunks);
+}
+
+export function assertNoNonStreamSdkFault(interaction: unknown): void {
+  const faultMeta = getAppliedFaultMeta(interaction);
+  if (faultMeta) {
+    throw createFaultError(faultMeta);
+  }
+}
+
+export function getStreamFaultError(interaction: unknown): Error | undefined {
+  const faultMeta = getAppliedFaultMeta(interaction);
+  if (!faultMeta) {
+    return undefined;
+  }
+  if (faultMeta.action.type === "truncated_stream") {
+    return createFaultError(faultMeta);
+  }
+  throw createFaultError(faultMeta);
 }
 
 export function getRecordedStreamChunks(interaction: {

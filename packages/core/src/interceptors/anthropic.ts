@@ -9,30 +9,29 @@ import type {
   VCRController,
 } from "../types.js";
 import {
+  assertNoNonStreamSdkFault,
   cloneReplayValue,
   collectAsyncChunks,
   getInterceptedOrFailClosed,
   getRecordedStreamChunks,
+  getStreamFaultError,
   isAsyncIterable,
   parseToolArgsJson,
   replayAsyncChunks,
+  shouldReplayAsSdkStream,
 } from "./stream-utils.js";
 
 export interface AnthropicClientLike {
   messages: {
-    create: (
-      params: Record<string, unknown>,
-      options?: unknown
-    ) => Promise<unknown>;
-    stream?: (
-      params: Record<string, unknown>,
-      options?: unknown
-    ) =>
-      | AsyncIterable<Record<string, unknown>>
-      | Promise<AsyncIterable<Record<string, unknown>>>;
-    [key: string]: unknown;
+    // Method syntax keeps parameter checking bivariant for real Anthropic SDK classes under strictFunctionTypes.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    create(params: any, ...args: any[]): PromiseLike<unknown>;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    stream?(
+      params: any,
+      ...args: any[]
+    ): AsyncIterable<unknown> | PromiseLike<AsyncIterable<unknown>>;
   };
-  [key: string]: unknown;
 }
 
 interface PendingAnthropicTool {
@@ -182,10 +181,8 @@ async function collectAnthropicStream(raw: unknown): Promise<{
 }
 
 export interface ClaudeAgentRunnerLike {
-  query: (
-    params: Record<string, unknown>
-  ) => AsyncIterable<Record<string, unknown>>;
-  [key: string]: unknown;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  query(params: any, ...args: any[]): AsyncIterable<unknown>;
 }
 
 function extractAnthropicUsage(
@@ -288,11 +285,14 @@ export function wrapAnthropic<T extends AnthropicClientLike>(
             },
           });
 
-          if (isStream || Array.isArray(interaction.response.sdk?.chunks)) {
+          if (shouldReplayAsSdkStream(interaction, isStream)) {
+            const truncErr = getStreamFaultError(interaction);
             return replayAsyncChunks<Record<string, unknown>>(
-              getRecordedStreamChunks(interaction)
+              getRecordedStreamChunks(interaction),
+              truncErr
             );
           }
+          assertNoNonStreamSdkFault(interaction);
           if (
             interaction.response.body &&
             typeof interaction.response.body === "object"
@@ -355,18 +355,22 @@ export function wrapAnthropic<T extends AnthropicClientLike>(
           return {
             async *[Symbol.asyncIterator]() {
               const interaction = await ensureInteraction();
+              const truncErr = getStreamFaultError(interaction);
               for await (const chunk of replayAsyncChunks<Record<string, unknown>>(
-                getRecordedStreamChunks(interaction)
+                getRecordedStreamChunks(interaction),
+                truncErr
               )) {
                 yield chunk;
               }
             },
             async finalText(): Promise<string> {
               const interaction = await ensureInteraction();
+              assertNoNonStreamSdkFault(interaction);
               return interaction.response.sdk?.text ?? "";
             },
             async finalMessage(): Promise<Record<string, unknown>> {
               const interaction = await ensureInteraction();
+              assertNoNonStreamSdkFault(interaction);
               const recordedBody = interaction.response.body;
               if (
                 recordedBody &&
@@ -471,7 +475,8 @@ export function wrapClaudeAgent<T extends ClaudeAgentRunnerLike>(
             execute: async () => {
               const events: Array<Record<string, unknown>> = [];
               let finalText: string | undefined;
-              for await (const ev of orig(params)) {
+              for await (const rawEv of orig(params)) {
+                const ev = (rawEv ?? {}) as Record<string, unknown>;
                 events.push(ev);
                 if (typeof ev.result === "string") {
                   finalText = ev.result;
@@ -491,8 +496,10 @@ export function wrapClaudeAgent<T extends ClaudeAgentRunnerLike>(
             },
           });
 
+          const truncErr = getStreamFaultError(interaction);
           for await (const ev of replayAsyncChunks<Record<string, unknown>>(
-            getRecordedStreamChunks(interaction)
+            getRecordedStreamChunks(interaction),
+            truncErr
           )) {
             yield ev;
           }
