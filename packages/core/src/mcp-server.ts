@@ -291,77 +291,68 @@ const READ_ONLY_ANNOTATIONS: McpToolAnnotations = {
   openWorldHint: false,
 };
 
+function singlePathInputSchema(pathDescription: string): McpToolDefinition["inputSchema"] {
+  return {
+    type: "object",
+    properties: {
+      path: {
+        type: "string",
+        description: pathDescription,
+      },
+    },
+    required: ["path"],
+    additionalProperties: false,
+  };
+}
+
 export const EVALVCR_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "evalvcr_inspect_cassette",
     title: "Inspect Cassette",
     description:
-      "Inspect a local evalvcr Cassette v1 JSON file and return its schema metadata, interaction count, kinds, SHA-256 fingerprints, and scrubbed status.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        path: {
-          type: "string",
-          description: "Path to a local evalvcr Cassette v1 (.evalvcr.json) file.",
-        },
-      },
-      required: ["path"],
-      additionalProperties: false,
-    },
+      "Read a single local evalvcr Cassette v1 (.evalvcr.json) file and return its schema metadata, runtime info, interaction summaries, SHA-256 fingerprints, and scrubbing status. Use this to explore what interactions a cassette contains; use evalvcr_verify_cassette to validate integrity/schema compliance or evalvcr_scrub_check to scan directories for leaks. Read-only, makes no network calls, and only reads files inside the configured workspace root.",
+    inputSchema: singlePathInputSchema(
+      "Relative or workspace-contained path to a single local Cassette v1 (.evalvcr.json) file."
+    ),
     annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: "evalvcr_verify_cassette",
     title: "Verify Cassette",
     description:
-      "Validate a local evalvcr Cassette v1 file against schema rules, SHA-256 canonical fingerprint integrity, and secret/PII scrubbing status.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        path: {
-          type: "string",
-          description: "Path to a local evalvcr Cassette v1 (.evalvcr.json) file to verify.",
-        },
-      },
-      required: ["path"],
-      additionalProperties: false,
-    },
+      "Verify a single local evalvcr Cassette v1 (.evalvcr.json) file against Cassette v1 schema rules, RFC 8785 canonical SHA-256 fingerprint integrity, and secret/PII scrubbing status, returning structured pass/fail diagnostics. Use this before trusting or replaying a cassette in CI; use evalvcr_inspect_cassette for metadata summaries or evalvcr_scrub_check to audit an entire directory. Read-only, makes no network calls, and rejects paths outside the configured workspace root.",
+    inputSchema: singlePathInputSchema(
+      "Relative or workspace-contained path to a single local Cassette v1 (.evalvcr.json) file to validate."
+    ),
     annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: "evalvcr_scrub_check",
     title: "Scrub Check",
     description:
-      "Audit a local Cassette v1 file or directory recursively for unscrubbed secrets, PII, or unnormalized redactions without modifying files.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        path: {
-          type: "string",
-          description:
-            "Path to a local Cassette v1 file or directory containing .evalvcr.json cassettes.",
-        },
-      },
-      required: ["path"],
-      additionalProperties: false,
-    },
+      "Audit a local Cassette v1 file or recursively scan a directory of .evalvcr.json cassettes for unscrubbed secrets, PII, or unnormalized redactions without modifying any file on disk. Use this for pre-commit or PR secret-hygiene audits across cassette folders; use evalvcr_verify_cassette to check schema and SHA-256 fingerprint integrity on a single file. Read-only, makes no network calls, and skips symlinks or paths outside the configured workspace root.",
+    inputSchema: singlePathInputSchema(
+      "Relative or workspace-contained path to a local Cassette v1 file or directory containing .evalvcr.json cassettes."
+    ),
     annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: "evalvcr_diff_reports",
     title: "Diff Reports",
     description:
-      "Compare baseline and current evalvcr Report v1 JSON files and return a deterministic regression diff summary.",
+      "Compare a baseline and current evalvcr Report v1 JSON file and return a deterministic regression diff covering pass rate, average score, per-case regressions/improvements, and new or resolved security findings. Use this to evaluate CI evaluation runs after code or prompt changes; use the cassette tools for raw .evalvcr.json recordings. Read-only, makes no network calls, and only reads files inside the configured workspace root.",
     inputSchema: {
       type: "object",
       properties: {
         baselinePath: {
           type: "string",
-          description: "Path to the baseline evalvcr Report v1 JSON file.",
+          description:
+            "Relative or workspace-contained path to the baseline evalvcr Report v1 JSON file.",
         },
         currentPath: {
           type: "string",
-          description: "Path to the current evalvcr Report v1 JSON file.",
+          description:
+            "Relative or workspace-contained path to the current evalvcr Report v1 JSON file to compare against baselinePath.",
         },
       },
       required: ["baselinePath", "currentPath"],

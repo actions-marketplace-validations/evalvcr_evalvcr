@@ -1331,6 +1331,30 @@ class TestMcpStdioFraming(unittest.TestCase):
             0,
         )
 
+        # 4. OSError on input stream exits cleanly with 0 without flushing partial buffered tail
+        class _InterruptingInputStream:
+            mode = "rb"
+
+            def __init__(self) -> None:
+                self._calls = 0
+
+            def read(self, _size: int = -1) -> bytes:
+                self._calls += 1
+                if self._calls == 1:
+                    return b'{"jsonrpc":"2.0","id":4,"method":"ping"}'
+                raise OSError("simulated read interruption")
+
+        err_out = io.BytesIO()
+        self.assertEqual(
+            run_mcp_stdio_server(
+                root_dir=REPO_ROOT,
+                input_stream=_InterruptingInputStream(),
+                output_stream=err_out,
+            ),
+            0,
+        )
+        self.assertEqual(err_out.getvalue(), b"")
+
 
 class TestMcpSubprocessE2E(unittest.TestCase):
     def _run_mcp_proc(
@@ -1668,20 +1692,38 @@ class TestMcpCrossLanguageParity(unittest.TestCase):
         ts_tool_chunks = [c for c in ts_tool_chunks if 'name: "evalvcr_' in c]
         self.assertEqual(len(ts_tool_chunks), len(EVALVCR_MCP_TOOLS))
 
+        # Verify shared single-path schema helper in TypeScript matches single-path contract
+        helper_match = re.search(
+            r"function singlePathInputSchema\([^)]*\)[^{]*\{(.*?)\n\}",
+            ts_src,
+            re.DOTALL,
+        )
+        if helper_match is not None:
+            helper_body = helper_match.group(1)
+            self.assertIn("path:", helper_body)
+            self.assertIn('required: ["path"]', helper_body)
+            self.assertIn("additionalProperties: false", helper_body)
+
         for py_tool, ts_chunk in zip(EVALVCR_MCP_TOOLS, ts_tool_chunks):
-            props_match = re.search(
-                r"properties:\s*\{(.*?)\n\s*\},\s*\n\s*required:\s*\[(.*?)\]",
-                ts_chunk,
-                re.DOTALL,
-            )
-            self.assertIsNotNone(props_match, msg=py_tool["name"])
-            assert props_match is not None
-            ts_prop_keys = re.findall(r"^\s*([a-zA-Z_][a-zA-Z0-9_]*):\s*\{", props_match.group(1), re.MULTILINE)
-            ts_required = re.findall(r'"([^"]+)"', props_match.group(2))
-            self.assertEqual(list(py_tool["inputSchema"]["properties"].keys()), ts_prop_keys)
-            self.assertEqual(py_tool["inputSchema"]["required"], ts_required)
-            self.assertIn("additionalProperties: false", ts_chunk)
-            self.assertIs(py_tool["inputSchema"]["additionalProperties"], False)
+            if "singlePathInputSchema(" in ts_chunk:
+                self.assertIsNotNone(helper_match, msg=py_tool["name"])
+                self.assertEqual(list(py_tool["inputSchema"]["properties"].keys()), ["path"])
+                self.assertEqual(py_tool["inputSchema"]["required"], ["path"])
+                self.assertIs(py_tool["inputSchema"]["additionalProperties"], False)
+            else:
+                props_match = re.search(
+                    r"properties:\s*\{(.*?)\n\s*\},\s*\n\s*required:\s*\[(.*?)\]",
+                    ts_chunk,
+                    re.DOTALL,
+                )
+                self.assertIsNotNone(props_match, msg=py_tool["name"])
+                assert props_match is not None
+                ts_prop_keys = re.findall(r"^\s*([a-zA-Z_][a-zA-Z0-9_]*):\s*\{", props_match.group(1), re.MULTILINE)
+                ts_required = re.findall(r'"([^"]+)"', props_match.group(2))
+                self.assertEqual(list(py_tool["inputSchema"]["properties"].keys()), ts_prop_keys)
+                self.assertEqual(py_tool["inputSchema"]["required"], ts_required)
+                self.assertIn("additionalProperties: false", ts_chunk)
+                self.assertIs(py_tool["inputSchema"]["additionalProperties"], False)
 
             # Verify top-level tool description matches TS verbatim
             desc_match = re.search(r'title:\s*"[^"]+",\s*description:\s*\n?\s*"([^"]+)"', ts_chunk)

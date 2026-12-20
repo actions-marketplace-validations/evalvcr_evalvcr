@@ -53,6 +53,7 @@ const NO_CONSOLE_LOG_ALLOWLIST = new Set([
 const JSON_FILES = [
   "package.json",
   "server.json",
+  "glama.json",
   "tsconfig.base.json",
   "packages/core/package.json",
   "packages/core/tsconfig.json",
@@ -117,6 +118,10 @@ function walkFiles(dirPath, filterFn, out = []) {
   return out;
 }
 
+function hasTrailingWhitespace(line) {
+  return line.endsWith(" ") || line.endsWith("\t");
+}
+
 function lintSourceFile(absPath, issues) {
   const rel = toPosix(relative(repoRoot, absPath));
   const raw = readFileSync(absPath, "utf8");
@@ -151,7 +156,7 @@ function lintSourceFile(absPath, issues) {
     const line = lines[i];
     const lineNo = i + 1;
 
-    if (/[ \t]+$/.test(line)) {
+    if (hasTrailingWhitespace(line)) {
       issues.push({
         file: rel,
         line: lineNo,
