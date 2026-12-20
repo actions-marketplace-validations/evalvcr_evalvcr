@@ -14,7 +14,12 @@ import {
   type CassetteDiffFormat,
 } from "./diff.js";
 import { initProject } from "./init.js";
-import { diffReports, startMcpStdioServer } from "./mcp-server.js";
+import {
+  diffReports,
+  startMcpStdioServer,
+  type ReportDiffBudgetOptions,
+  type ReportDiffFindingGate,
+} from "./mcp-server.js";
 import { migrateEvalite } from "./migrate-evalite.js";
 import { formatReport, type ReportFormat } from "./reporters/index.js";
 import { EvalVCRInputError, runEvals, startEvalWatch } from "./runner.js";
@@ -44,7 +49,7 @@ Usage:
   evalvcr serve [--host 127.0.0.1] [--port 4310] [--dir .evalvcr]
   evalvcr mcp [--root <dir>]
   evalvcr inspect <file.json> [--format pretty|json] [--json] [--output <file>]
-  evalvcr diff <baseline.json> <actual.json> [--format pretty|json|markdown] [--json] [--compact] [--ignore-response] [--output <file>]
+  evalvcr diff <baseline.json> <actual.json> [--format pretty|json|markdown] [--json] [--compact] [--ignore-response] [--max-score-drop <0..1>] [--max-cost-increase-usd <num>] [--fail-on-new-finding <error|warning|info|off>] [--output <file>]
   evalvcr scrub <cassette.json> [--write]
   evalvcr scrub <path...> [--check] [--format pretty|json]
   evalvcr verify [paths...] [--format pretty|json] [--json]
@@ -64,8 +69,11 @@ Options:
   --output <file>       Write formatted output to file
   --ci                  Also generate .github/workflows/evalvcr.yml (init)
   --force               Overwrite existing scaffolded files (init)
-  --compact             Show only totals and regressed, newly failing, or drifted cases (diff)
-  --ignore-response     Compare request envelopes & fingerprints only (diff)
+  --compact                     Show only totals and regressed, newly failing, or drifted cases (diff)
+  --ignore-response             Compare request envelopes & fingerprints only (diff cassettes)
+  --max-score-drop <num>        Max allowed averageScore drop 0..1 before failing (diff reports)
+  --max-cost-increase-usd <num> Max allowed totalCostUsd increase >= 0 before failing (diff reports)
+  --fail-on-new-finding <lvl>   New finding gate: error | warning | info | off (diff reports)
   --write               Apply modifications in-place (migrate-evalite, scrub)
   --dry-run             Preview migration changes without writing (default)
   --root <dir>          Workspace root directory for MCP stdio server (default: cwd)
@@ -112,6 +120,9 @@ const ALL_VALUE_FLAGS = new Set([
   "dir",
   "filter",
   "root",
+  "max-score-drop",
+  "max-cost-increase-usd",
+  "fail-on-new-finding",
 ]);
 
 const COMMAND_ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
@@ -149,7 +160,17 @@ const COMMAND_ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
   ]),
   mcp: new Set(["help", "version", "root"]),
   inspect: new Set(["help", "version", "format", "output"]),
-  diff: new Set(["help", "version", "format", "compact", "ignore-response", "output"]),
+  diff: new Set([
+    "help",
+    "version",
+    "format",
+    "compact",
+    "ignore-response",
+    "max-score-drop",
+    "max-cost-increase-usd",
+    "fail-on-new-finding",
+    "output",
+  ]),
   scrub: new Set(["help", "version", "write", "format", "check"]),
   verify: new Set(["help", "version", "format"]),
   export: new Set(["help", "version", "format", "output"]),
@@ -319,6 +340,18 @@ function writeOutput(
   process.stdout.write(text.endsWith("\n") ? text : `${text}\n`);
 }
 
+function readUtf8Strict(absPath: string, rawPath: string): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true })
+      .decode(readFileSync(absPath))
+      .replace(/^\uFEFF/, "");
+  } catch (err) {
+    throw new EvalVCRInputError(
+      `Failed to read UTF-8 file "${rawPath}": ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+}
+
 function readJsonFileStrict(rawPath: string): unknown {
   const abs = resolve(rawPath);
   if (!existsSync(abs)) {
@@ -327,7 +360,7 @@ function readJsonFileStrict(rawPath: string): unknown {
   if (statSync(abs).isDirectory()) {
     throw new EvalVCRInputError(`Expected a file but got directory: ${rawPath}`);
   }
-  const content = readFileSync(abs, "utf8").replace(/^\uFEFF/, "");
+  const content = readUtf8Strict(abs, rawPath);
   try {
     return JSON.parse(content) as unknown;
   } catch (err) {
@@ -681,12 +714,57 @@ function handleDiff(
     );
   }
   const compact = flags.get("compact") === true;
+  const maxScoreDropRaw = getStringFlag(flags, "max-score-drop");
+  const maxCostIncreaseRaw = getStringFlag(flags, "max-cost-increase-usd");
+  const failOnNewFindingRaw = getStringFlag(flags, "fail-on-new-finding");
+  const hasBudgetFlags =
+    maxScoreDropRaw !== undefined ||
+    maxCostIncreaseRaw !== undefined ||
+    failOnNewFindingRaw !== undefined;
+
+  let budgetOptions: ReportDiffBudgetOptions | undefined;
+  if (hasBudgetFlags) {
+    budgetOptions = {};
+    if (maxScoreDropRaw !== undefined) {
+      const val = Number(maxScoreDropRaw);
+      if (maxScoreDropRaw.trim().length === 0 || !Number.isFinite(val) || val < 0 || val > 1) {
+        throw new EvalVCRInputError(
+          `Invalid --max-score-drop "${maxScoreDropRaw}". Expected finite number in 0..1.`
+        );
+      }
+      budgetOptions.maxScoreDrop = val;
+    }
+    if (maxCostIncreaseRaw !== undefined) {
+      const val = Number(maxCostIncreaseRaw);
+      if (maxCostIncreaseRaw.trim().length === 0 || !Number.isFinite(val) || val < 0) {
+        throw new EvalVCRInputError(
+          `Invalid --max-cost-increase-usd "${maxCostIncreaseRaw}". Expected finite number >= 0.`
+        );
+      }
+      budgetOptions.maxCostIncreaseUsd = val;
+    }
+    if (failOnNewFindingRaw !== undefined) {
+      const lvl = failOnNewFindingRaw.toLowerCase();
+      if (lvl !== "error" && lvl !== "warning" && lvl !== "info" && lvl !== "off") {
+        throw new EvalVCRInputError(
+          `Invalid --fail-on-new-finding "${failOnNewFindingRaw}". Expected error|warning|info|off.`
+        );
+      }
+      budgetOptions.failOnNewFinding = lvl as ReportDiffFindingGate;
+    }
+  }
+
   const baselineParsed = readJsonFileStrict(baselinePath);
   const actualParsed = readJsonFileStrict(actualPath);
 
   const baselineCassette = validateCassetteV1(baselineParsed);
   const actualCassette = validateCassetteV1(actualParsed);
   if (baselineCassette.valid && actualCassette.valid) {
+    if (hasBudgetFlags) {
+      throw new EvalVCRInputError(
+        "Regression budget flags (--max-score-drop, --max-cost-increase-usd, --fail-on-new-finding) apply only to Report v1 diffs."
+      );
+    }
     const diffReport = diffCassettes(baselineCassette.data, actualCassette.data, {
       ignoreResponse: flags.get("ignore-response") === true,
     });
@@ -700,7 +778,16 @@ function handleDiff(
   const baselineReport = validateReportV1(baselineParsed);
   const actualReport = validateReportV1(actualParsed);
   if (baselineReport.valid && actualReport.valid) {
-    const reportDiff = diffReports(baselineReport.data, actualReport.data);
+    if (flags.get("ignore-response") === true) {
+      throw new EvalVCRInputError(
+        "Option --ignore-response applies only to Cassette v1 diffs."
+      );
+    }
+    const reportDiff = diffReports(
+      baselineReport.data,
+      actualReport.data,
+      budgetOptions
+    );
     const rendered = formatReportDiff(reportDiff, fmtRaw as CassetteDiffFormat, {
       compact,
     });
@@ -757,7 +844,9 @@ function collectCassetteFiles(rawPath: string): string[] {
       a.name.localeCompare(b.name)
     )) {
       if (entry.isDirectory()) {
-        if (!skipDirs.has(entry.name)) {
+        const skipKey =
+          process.platform === "win32" ? entry.name.toLowerCase() : entry.name;
+        if (!skipDirs.has(skipKey)) {
           walk(join(dir, entry.name));
         }
       } else if (entry.isFile() && entry.name.endsWith(".evalvcr.json")) {
@@ -843,8 +932,11 @@ function handleScrub(
   for (const file of files) {
     let parsed: unknown;
     try {
-      parsed = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, "")) as unknown;
+      parsed = JSON.parse(readUtf8Strict(file, file)) as unknown;
     } catch (err) {
+      if (err instanceof EvalVCRInputError) {
+        throw err;
+      }
       throw new EvalVCRInputError(
         `Malformed JSON in "${file}": ${err instanceof Error ? err.message : String(err)}`
       );

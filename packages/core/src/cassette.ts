@@ -47,6 +47,7 @@ export interface VCREngineOptions {
   requestNormalizers?: RequestNormalizer[];
   faults?: readonly FaultRule[];
   faultSeed?: number;
+  maxTotalDelayMs?: number;
   sdkVersion?: string;
   metadata?: Record<string, unknown>;
 }
@@ -456,7 +457,8 @@ export class VCREngine implements VCRController {
       : [];
     this.faultEngine = new FaultEngine(
       options.faults ?? [],
-      options.faultSeed ?? DEFAULT_FAULT_SEED
+      options.faultSeed ?? DEFAULT_FAULT_SEED,
+      options.maxTotalDelayMs
     );
     this.sdkVersion = options.sdkVersion ?? EVALVCR_VERSION;
     this.metadata = options.metadata;
@@ -490,7 +492,9 @@ export class VCREngine implements VCRController {
       return;
     }
 
-    const rawText = readFileSync(this.cassettePath, "utf8").replace(/^\uFEFF/, "");
+    const rawText = new TextDecoder("utf-8", { fatal: true })
+      .decode(readFileSync(this.cassettePath))
+      .replace(/^\uFEFF/, "");
     const parsed: unknown = JSON.parse(rawText);
     const validated = validateCassetteV1(parsed);
     if (!validated.valid) {
@@ -581,7 +585,8 @@ export class VCREngine implements VCRController {
       this.consumedIndices.add(params.slotIndex);
     }
     if (fault.action.type === "timeout") {
-      const delayMs = fault.action.delayMs ?? 0;
+      const requestedDelayMs = fault.action.delayMs ?? 0;
+      const delayMs = this.faultEngine.consumeDelayBudget(requestedDelayMs);
       if (delayMs > 0) {
         await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
       }

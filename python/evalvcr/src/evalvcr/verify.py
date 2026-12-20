@@ -9,10 +9,19 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, NoReturn, Sequence
 
-from evalvcr.cassette import validate_cassette_v1, validate_report_v1
-from evalvcr.scrub import scrub_cassette_detailed, scrub_text
+from evalvcr.cassette import (
+    _HEX64_RE,
+    compute_cassette_integrity_digest,
+    validate_cassette_v1,
+    validate_report_v1,
+)
+from evalvcr.scrub import scrub_cassette_detailed, scrub_text, scrub_value_detailed
+
+
+def _reject_json_constant(token: str) -> NoReturn:
+    raise ValueError(f"Unexpected JSON constant: {token}")
 
 _PRUNE_DIRS: frozenset[str] = frozenset(
     {
@@ -89,7 +98,8 @@ def _collect_cassettes_recursive(
         root_path = Path(root)
         kept_dirs: list[str] = []
         for d in sorted(dirnames):
-            if d in _PRUNE_DIRS:
+            prune_name = d.lower() if sys.platform == "win32" else d
+            if prune_name in _PRUNE_DIRS:
                 continue
             child = root_path / d
             if _is_symlink_or_junction(child):
@@ -150,6 +160,57 @@ def _display_verify_path(file_path: Path, cwd: Path) -> str:
         return scrub_text(str(file_path).replace("\\", "/"))
 
 
+_MAX_REPORT_REDACTION_ISSUES: int = 50
+
+
+def _collect_unscrubbed_paths(
+    original: Any,
+    scrubbed: Any,
+    max_issues: int = _MAX_REPORT_REDACTION_ISSUES,
+) -> tuple[list[str], bool]:
+    paths: list[str] = []
+    truncated = False
+    stack: list[tuple[Any, Any, str]] = [(original, scrubbed, "")]
+
+    while stack:
+        orig, clean, path = stack.pop()
+        if type(orig) is type(clean) and orig == clean:
+            continue
+
+        if isinstance(orig, list) and isinstance(clean, list):
+            if len(orig) != len(clean):
+                if len(paths) >= max_issues:
+                    truncated = True
+                    break
+                paths.append(scrub_text(path or "report"))
+                continue
+            for idx in range(len(orig) - 1, -1, -1):
+                child_path = f"{path}[{idx}]" if path else f"[{idx}]"
+                stack.append((orig[idx], clean[idx], child_path))
+            continue
+
+        if isinstance(orig, dict) and isinstance(clean, dict):
+            keys = list(orig.keys())
+            for idx in range(len(keys) - 1, -1, -1):
+                key = keys[idx]
+                key_str = str(key)
+                child_path = f"{path}.{key_str}" if path else key_str
+                if scrub_text(key_str) != key_str:
+                    if len(paths) >= max_issues:
+                        truncated = True
+                        break
+                    paths.append(scrub_text(child_path))
+                stack.append((orig[key], clean.get(key), child_path))
+            continue
+
+        if len(paths) >= max_issues:
+            truncated = True
+            break
+        paths.append(scrub_text(path or "report"))
+
+    return paths, truncated
+
+
 def verify_artifact_file(
     file_path: str | Path,
     cwd: str | Path | None = None,
@@ -160,7 +221,7 @@ def verify_artifact_file(
 
     try:
         raw_text = path.read_text(encoding="utf-8-sig")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         return {
             "file": display,
             "kind": "unknown",
@@ -169,8 +230,8 @@ def verify_artifact_file(
         }
 
     try:
-        parsed = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
+        parsed = json.loads(raw_text, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
         return {
             "file": display,
             "kind": "unknown",
@@ -198,6 +259,11 @@ def verify_artifact_file(
         )
 
         if validated.valid and validated.data is not None:
+            scrub_meta = validated.data.get("scrubbing")
+            if isinstance(scrub_meta, dict) and scrub_meta.get("enabled") is False:
+                issues.append(
+                    "Cassette scrubbing is disabled (scrubbing.enabled is false); run 'evalvcr scrub <path> --write'"
+                )
             scrubbed, delta = scrub_cassette_detailed(validated.data)
             if delta > 0:
                 issues.append(
@@ -205,11 +271,36 @@ def verify_artifact_file(
                 )
             orig_list = validated.data.get("interactions", [])
             scrub_list = scrubbed.get("interactions", [])
+            prev_seq = -1
             for idx, (orig_item, scrub_item) in enumerate(zip(orig_list, scrub_list)):
+                seq_val = orig_item.get("seq")
+                if isinstance(seq_val, int) and not isinstance(seq_val, bool):
+                    if seq_val <= prev_seq:
+                        issues.append(
+                            f"interactions[{idx}].seq ({seq_val}) must be strictly monotonic (previous seq={prev_seq})"
+                        )
+                    prev_seq = seq_val
                 if scrub_item.get("fingerprint") != orig_item.get("fingerprint"):
                     issues.append(
                         f"interactions[{idx}].fingerprint does not match canonical request envelope; run 'evalvcr scrub <path> --write'"
                     )
+            if "integrity" in parsed:
+                raw_integrity = parsed["integrity"]
+                if (
+                    not isinstance(raw_integrity, dict)
+                    or raw_integrity.get("algorithm") != "sha256"
+                    or not isinstance(raw_integrity.get("digest"), str)
+                    or not _HEX64_RE.fullmatch(raw_integrity["digest"])
+                ):
+                    issues.append(
+                        'integrity must be an object with algorithm "sha256" and 64-char hex digest'
+                    )
+                else:
+                    expected_digest = compute_cassette_integrity_digest(validated.data)
+                    if raw_integrity["digest"] != expected_digest:
+                        issues.append(
+                            "Cassette integrity digest mismatch (cassette content may have been tampered)"
+                        )
 
         return {
             "file": display,
@@ -224,11 +315,54 @@ def verify_artifact_file(
         issues = [] if validated.valid else [scrub_text(e) for e in validated.errors]
         if validated.valid and validated.data is not None:
             for idx, finding in enumerate(validated.data.get("findings", [])):
-                ev = finding.get("evidence")
-                if isinstance(ev, str) and scrub_text(ev) != ev:
+                if not isinstance(finding, dict):
+                    issues.append(f"findings[{idx}] must be an object")
+            for s_idx, suite in enumerate(validated.data.get("suites", [])):
+                if not isinstance(suite, dict):
+                    issues.append(f"suites[{s_idx}] must be an object")
+                    continue
+                cases = suite.get("cases")
+                if not isinstance(cases, list):
+                    continue
+                for c_idx, tc in enumerate(cases):
+                    if not isinstance(tc, dict):
+                        issues.append(f"suites[{s_idx}].cases[{c_idx}] must be an object")
+                        continue
+                    trials = tc.get("trials")
+                    if not isinstance(trials, list):
+                        continue
+                    for t_idx, tr in enumerate(trials):
+                        if not isinstance(tr, dict):
+                            issues.append(
+                                f"suites[{s_idx}].cases[{c_idx}].trials[{t_idx}] must be an object"
+                            )
+                            continue
+                        scores = tr.get("scores")
+                        if not isinstance(scores, list):
+                            continue
+                        for sc_idx, sc in enumerate(scores):
+                            if not isinstance(sc, dict):
+                                issues.append(
+                                    f"suites[{s_idx}].cases[{c_idx}].trials[{t_idx}].scores[{sc_idx}] must be an object"
+                                )
+
+            scrub_res = scrub_value_detailed(validated.data)
+            unscrubbed_paths, truncated = _collect_unscrubbed_paths(
+                validated.data, scrub_res.value
+            )
+            if unscrubbed_paths:
+                for path_str in unscrubbed_paths:
                     issues.append(
-                        f"findings[{idx}].evidence contains unscrubbed secret or PII"
+                        f"{path_str} contains unscrubbed secret or PII"
                     )
+                if truncated:
+                    issues.append(
+                        f"Additional unscrubbed secret or PII occurrences omitted (showing first {_MAX_REPORT_REDACTION_ISSUES})"
+                    )
+            elif scrub_res.redacted_count > 0:
+                issues.append(
+                    f"Report contains unscrubbed secret or PII ({scrub_res.redacted_count} redaction(s))"
+                )
 
         return {
             "file": display,
