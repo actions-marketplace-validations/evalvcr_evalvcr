@@ -4,9 +4,25 @@
 // language: TypeScript | runtime: Node >= 20 (ESM) | SARIF 2.1.0 report formatter
 
 import { createHash } from "node:crypto";
-import { isAbsolute, relative } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { scrubText } from "../scrub.js";
 import type { FindingSeverity, ReportV1 } from "../types.js";
 import { EVALVCR_VERSION } from "../version.js";
+
+function resolveRealpathOrParent(targetPath: string): string {
+  const abs = resolve(targetPath);
+  if (existsSync(abs)) {
+    try {
+      return realpathSync(abs);
+    } catch {
+      return abs;
+    }
+  }
+  const parent = dirname(abs);
+  if (parent === abs) return abs;
+  return join(resolveRealpathOrParent(parent), basename(abs));
+}
 
 function severityRank(level: "error" | "warning" | "note"): number {
   if (level === "error") return 3;
@@ -21,34 +37,39 @@ function encodeSarifSegment(part: string): string {
   );
 }
 
-export function normalizeSarifUri(rawFile?: unknown): string {
-  const fallback = "evalvcr.report.json";
-  if (typeof rawFile !== "string" || /[\x00-\x1f\x7f-\x9f]/.test(rawFile)) return fallback;
+export function tryNormalizeSarifUri(rawFile?: unknown): string | null {
+  if (typeof rawFile !== "string" || /[\x00-\x1f\x7f-\x9f]/.test(rawFile)) return null;
   const trimmed = rawFile.trim();
-  if (!trimmed || /^(?:\\\\|\/\/)/.test(trimmed)) return fallback;
-  if (process.platform === "win32" && /^[\\/]/.test(trimmed)) return fallback;
+  if (!trimmed || /^(?:\\\\|\/\/)/.test(trimmed)) return null;
+  if (process.platform === "win32" && /^[\\/]/.test(trimmed)) return null;
   // Drive-relative paths are ambiguous even on Windows; foreign drives and
   // Windows-rooted paths are not valid native absolute paths on POSIX runners.
   const drive = /^[a-zA-Z]:/.test(trimmed);
-  if (drive && !/^[a-zA-Z]:[\\/]/.test(trimmed)) return fallback;
-  if (process.platform !== "win32" && (drive || trimmed.startsWith("\\"))) return fallback;
-  if (!drive && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return fallback;
-  if (trimmed.split(/[\\/]/).includes("..")) return fallback;
+  if (drive && !/^[a-zA-Z]:[\\/]/.test(trimmed)) return null;
+  if (process.platform !== "win32" && (drive || trimmed.startsWith("\\"))) return null;
+  if (!drive && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return null;
+  if (trimmed.split(/[\\/]/).includes("..")) return null;
   let target = trimmed;
   if (isAbsolute(target)) {
-    target = relative(process.cwd(), target);
-    if (!target || isAbsolute(target) || target.split(/[\\/]/).includes("..")) return fallback;
+    const cwdReal = resolveRealpathOrParent(process.cwd());
+    const targetReal = resolveRealpathOrParent(target);
+    target = relative(cwdReal, targetReal);
+    if (!target || isAbsolute(target) || target.split(/[\\/]/).includes("..")) return null;
   }
   target = target.replace(/\\/g, "/");
-  if (/^[a-zA-Z]:/.test(target) || target.startsWith("/") || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target)) return fallback;
+  if (/^[a-zA-Z]:/.test(target) || target.startsWith("/") || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target)) return null;
   const parts = target.split("/").filter((part) => part && part !== ".");
   const normalized = parts.join("/");
-  if (!normalized || /^[a-zA-Z]:/.test(normalized) || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(normalized)) return fallback;
+  if (!normalized || /^[a-zA-Z]:/.test(normalized) || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(normalized)) return null;
   try {
     return parts.map(encodeSarifSegment).join("/");
   } catch {
-    return fallback;
+    return null;
   }
+}
+
+export function normalizeSarifUri(rawFile?: unknown): string {
+  return tryNormalizeSarifUri(rawFile) ?? "evalvcr.report.json";
 }
 
 export interface SarifLog {
@@ -123,18 +144,109 @@ function primaryLocationLineHash(
     .slice(0, 32);
 }
 
-export function toSarif(report: ReportV1, version = EVALVCR_VERSION): SarifLog {
-  const rulesMap = new Map<
-    string,
-    {
-      id: string;
-      name?: string;
-      shortDescription: { text: string };
-      help: { text: string };
-      defaultConfiguration: { level: "error" | "warning" | "note" };
-      properties?: { tags: string[]; "security-severity": string };
-    }
-  >();
+export interface ToSarifOptions {
+  includeDrift?: boolean;
+}
+
+type SarifRule = SarifLog["runs"][0]["tool"]["driver"]["rules"][0];
+type SarifResult = SarifLog["runs"][0]["results"][0];
+
+const DRIFT_HELP_TEXT =
+  "Inspect request differences with 'evalvcr diff' or refresh the cassette with '--mode record' if the change is intentional.";
+const MISS_HELP_TEXT =
+  "No matching recorded interaction was found during replay. Inspect the cassette with 'evalvcr inspect' or re-record with '--mode record'.";
+
+function safeNonNegInt(value: unknown): number | undefined {
+  return typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 0 &&
+    value <= Number.MAX_SAFE_INTEGER
+    ? value
+    : undefined;
+}
+
+function ensureDriftRule(rulesMap: Map<string, SarifRule>, isStrictDrift: boolean): string {
+  const ruleId = isStrictDrift ? "evalvcr/cassette-drift" : "evalvcr/cassette-miss";
+  if (!rulesMap.has(ruleId)) {
+    rulesMap.set(ruleId, {
+      id: ruleId,
+      name: ruleId,
+      shortDescription: { text: stableRuleText(ruleId) },
+      help: { text: isStrictDrift ? DRIFT_HELP_TEXT : MISS_HELP_TEXT },
+      defaultConfiguration: { level: "error" },
+      properties: { tags: ["reliability", "vcr-drift"], "security-severity": "5.0" },
+    });
+  }
+  return ruleId;
+}
+
+function buildDriftSarifResult(
+  suite: ReportV1["suites"][number],
+  evalCase: ReportV1["suites"][number]["cases"][number],
+  trial: ReportV1["suites"][number]["cases"][number]["trials"][number],
+  tIdx: number,
+  rulesMap: Map<string, SarifRule>
+): SarifResult | null {
+  if (!trial || typeof trial !== "object") return null;
+  const drift = trial.drift && typeof trial.drift === "object" ? trial.drift : undefined;
+  const rawError = typeof trial.error === "string" ? trial.error.trim() : "";
+  const isDriftErr = /Cassette strict drift/i.test(rawError);
+  if (!drift && !isDriftErr && !/Cassette (?:replay )?miss/i.test(rawError)) return null;
+
+  const seqVal = safeNonNegInt(drift?.seq);
+  const isStrictDrift = seqVal !== undefined || isDriftErr;
+  const ruleId = ensureDriftRule(rulesMap, isStrictDrift);
+  const suiteName = typeof suite?.name === "string" ? scrubText(suite.name) : "";
+  const caseName = typeof evalCase?.name === "string" ? scrubText(evalCase.name) : "";
+  const uri =
+    tryNormalizeSarifUri(typeof evalCase.cassettePath === "string" ? scrubText(evalCase.cassettePath) : undefined) ??
+    tryNormalizeSarifUri(typeof suite?.file === "string" ? scrubText(suite.file) : undefined) ??
+    "evalvcr.report.json";
+
+  const baseMsg = rawError
+    ? scrubText(rawError)
+    : isStrictDrift
+      ? "Strict VCR cassette drift detected"
+      : "VCR cassette replay miss detected";
+  const cleanFirstDiffPath =
+    typeof drift?.firstDiffPath === "string" && drift.firstDiffPath.trim()
+      ? scrubText(drift.firstDiffPath.trim())
+      : undefined;
+  const cleanCassette =
+    typeof drift?.cassette === "string" && drift.cassette.trim()
+      ? scrubText(drift.cassette.trim())
+      : undefined;
+  const msgText =
+    cleanFirstDiffPath && !baseMsg.includes(cleanFirstDiffPath)
+      ? `${baseMsg} | First diff: ${cleanFirstDiffPath}`
+      : baseMsg;
+  const trialIdx = safeNonNegInt(trial.trialIndex) ?? tIdx;
+
+  return {
+    ruleId,
+    level: "error",
+    message: { text: msgText },
+    locations: [{ physicalLocation: { artifactLocation: { uri }, region: { startLine: 1 } } }],
+    partialFingerprints: {
+      primaryLocationLineHash: primaryLocationLineHash(ruleId, uri, suiteName, caseName, `${trialIdx}:${msgText}`),
+    },
+    properties: {
+      suite: suiteName,
+      caseName,
+      ...(cleanCassette ? { cassette: cleanCassette } : {}),
+      ...(seqVal !== undefined ? { seq: seqVal } : {}),
+      ...(cleanFirstDiffPath ? { firstDiffPath: cleanFirstDiffPath } : {}),
+    },
+  };
+}
+
+export function toSarif(
+  report: ReportV1,
+  version = EVALVCR_VERSION,
+  options: ToSarifOptions = {}
+): SarifLog {
+  const includeDrift = options.includeDrift !== false;
+  const rulesMap = new Map<string, SarifRule>();
 
   for (const finding of report.findings) {
     const level = mapSeverityToSarifLevel(finding.severity);
@@ -159,7 +271,7 @@ export function toSarif(report: ReportV1, version = EVALVCR_VERSION): SarifLog {
     }
   }
 
-  const results = report.findings.map((finding) => {
+  const results: SarifResult[] = report.findings.map((finding) => {
     const level = mapSeverityToSarifLevel(finding.severity);
     const uri = normalizeSarifUri(finding.file);
     const textParts = [finding.message];
@@ -203,6 +315,18 @@ export function toSarif(report: ReportV1, version = EVALVCR_VERSION): SarifLog {
         : {}),
     };
   });
+
+  if (includeDrift && Array.isArray(report.suites)) {
+    for (const suite of report.suites) {
+      for (const evalCase of suite?.cases ?? []) {
+        const trials = evalCase?.trials ?? [];
+        for (let tIdx = 0; tIdx < trials.length; tIdx += 1) {
+          const entry = buildDriftSarifResult(suite, evalCase, trials[tIdx]!, tIdx, rulesMap);
+          if (entry) results.push(entry);
+        }
+      }
+    }
+  }
 
   return {
     $schema:
