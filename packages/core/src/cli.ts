@@ -255,6 +255,9 @@ function parseCliArgs(argv: string[]): ParsedArgs {
       const next = argv[i + 1];
       const isNegativeNumber =
         typeof next === "string" && /^-(?:\d+(?:\.\d+)?|\.\d+)$/.test(next);
+      const isNegativeBudget =
+        typeof next === "string" &&
+        /^-(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(next);
       if (
         next === undefined ||
         (next.startsWith("-") &&
@@ -265,6 +268,13 @@ function parseCliArgs(argv: string[]): ParsedArgs {
               key === "max-bytes" ||
               key === "max-interactions" ||
               key === "max-age-days")
+          ) &&
+          !(
+            isNegativeBudget &&
+            (key === "max-score-drop" ||
+              key === "max-latency-increase-pct" ||
+              key === "max-token-increase-pct" ||
+              key === "max-cost-increase-usd")
           ))
       ) {
         throw new EvalVCRInputError(`Missing value for --${key}`);
