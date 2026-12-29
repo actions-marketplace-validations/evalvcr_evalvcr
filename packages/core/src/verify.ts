@@ -204,17 +204,33 @@ function collectUnscrubbedPaths(
 
     if (origIsObj && cleanIsObj) {
       const keys = Object.keys(orig);
+      const scrubbedKeys = keys.map((key) => scrubText(key));
+      const scrubbedKeyCounts = new Map<string, number>();
+      for (const sk of scrubbedKeys) {
+        scrubbedKeyCounts.set(sk, (scrubbedKeyCounts.get(sk) ?? 0) + 1);
+      }
       for (let i = keys.length - 1; i >= 0; i -= 1) {
         const key = keys[i]!;
-        const childPath = path ? `${path}.${key}` : key;
-        if (scrubText(key) !== key) {
+        const scrubbedKey = scrubbedKeys[i]!;
+        const keyDirty = scrubbedKey !== key;
+        const childPath = path ? `${path}.${scrubbedKey}` : scrubbedKey;
+        if (keyDirty) {
           if (paths.length >= maxIssues) {
             truncated = true;
             break;
           }
           paths.push(scrubText(childPath));
         }
-        stack.push([orig[key], clean[key], childPath]);
+        const isCollision = (scrubbedKeyCounts.get(scrubbedKey) ?? 0) > 1;
+        if (isCollision) {
+          const selfClean = scrubValueDetailed(orig[key]).value;
+          stack.push([orig[key], selfClean, childPath]);
+        } else {
+          const hasClean = Object.hasOwn(clean, scrubbedKey);
+          if (!keyDirty || hasClean) {
+            stack.push([orig[key], hasClean ? clean[scrubbedKey] : undefined, childPath]);
+          }
+        }
       }
       continue;
     }
